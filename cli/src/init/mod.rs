@@ -390,9 +390,11 @@ pub fn run(cmd: crate::InitCommand) -> CliResult {
     progress.done("Scaffold files written");
 
     // Optional git setup (unless already in a git repo)
-    progress.step("Configuring git...");
-    maybe_initialize_git_repo(&name, git_setup);
-    progress.done("Git setup complete");
+    if !matches!(git_setup, GitSetup::Skip) {
+        progress.step("Configuring git...");
+        maybe_initialize_git_repo(&name, git_setup);
+        progress.done("Git setup complete");
+    }
 
     // Save preferences for next time (disable animation after first run)
     let saved_git_default = if no_git {
