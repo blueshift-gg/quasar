@@ -69,12 +69,50 @@ pub fn is_on_curve(_: &[u8; 32]) -> bool {
     kani::any()
 }
 
-/// Any value of the sysvar.
-pub fn sysvar(_: &Address, out: &mut [u8]) -> Result {
-    for byte in out {
-        *byte = kani::any();
+/// Any value of a cached fixed-size sysvar (or `UnsupportedSysvar`).
+pub fn sysvar(id: &Address, out: &mut [u8]) -> Result {
+    if kani::any() {
+        return Err(crate::ProgramError::UnsupportedSysvar);
     }
+    fill_canonical_sysvar(id, 0, out);
     Ok(())
+}
+
+/// Any bytes of a sysvar starting at `offset`, modelling Agave's overflow
+/// pre-check and status codes 1 (`InvalidArgument`) and 2 (`UnsupportedSysvar`).
+pub fn sysvar_at(id: &Address, offset: u64, out: &mut [u8]) -> Result {
+    if offset.checked_add(out.len() as u64).is_none() {
+        return Err(crate::ProgramError::InvalidArgument);
+    }
+    match kani::any::<u8>() {
+        0 => {
+            fill_canonical_sysvar(id, offset, out);
+            Ok(())
+        }
+        1 => Err(crate::ProgramError::InvalidArgument),
+        _ => Err(crate::ProgramError::UnsupportedSysvar),
+    }
+}
+
+/// Fills `out` with symbolic bytes, constraining known `bool` field positions
+/// (`EpochSchedule::warmup` at offset 16, `EpochRewards::active` at offset 80)
+/// to canonical `0 | 1` values as the Solana runtime guarantees.
+fn fill_canonical_sysvar(id: &Address, offset: u64, out: &mut [u8]) {
+    use crate::sysvar::{EpochRewards, EpochSchedule, SysvarData};
+    let bool_offset = if *id == EpochSchedule::ID {
+        Some(16u64)
+    } else if *id == EpochRewards::ID {
+        Some(80u64)
+    } else {
+        None
+    };
+    for (i, byte) in out.iter_mut().enumerate() {
+        if bool_offset == Some(offset + i as u64) {
+            *byte = u8::from(kani::any::<bool>());
+        } else {
+            *byte = kani::any();
+        }
+    }
 }
 
 /// # Safety

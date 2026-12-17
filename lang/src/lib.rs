@@ -152,7 +152,10 @@ pub mod prelude {
         program, property,
         remaining::Remaining,
         require,
-        sysvar::{Clock, Rent, Sysvar, SysvarData},
+        sysvar::{
+            Clock, EpochRewards, EpochSchedule, FixedSysvar, Instructions, LastRestartSlot, Rent,
+            SlotHashes, StakeHistory, Sysvar, SysvarData,
+        },
         wrapper::{
             Interface, Program, Signer, SystemAccount, SystemProgram, UncheckedAccount, Wrapper,
         },
