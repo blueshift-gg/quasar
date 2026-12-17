@@ -43,8 +43,8 @@ A by `take`.
 
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 21010 | 22892 | 10611 | 28632 |
-| the same, built with `debug` | 22067 | 24000 | 11179 | 91040 |
+| Quasar, this repository | 21010 | 22892 | 10611 | 28592 |
+| the same, built with `debug` | 22067 | 24000 | 11179 | 91000 |
 | Quasar master (b0de7db) | 21002 | 22872 | 10574 | 41584 |
 
 ## Multisig
@@ -55,7 +55,7 @@ sizes the configuration to its content.
 
 | Implementation | create (CU) | deposit (CU) | execute (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 2029 | 1960 | 2380 | 24000 |
+| Quasar, this repository | 2029 | 1960 | 2380 | 23920 |
 | Quasar master (b0de7db) | 3347 | 1948 | 2436 | 26440 |
 
 ## AMM
@@ -66,8 +66,8 @@ LP mint; the deposit is the first.
 
 | Implementation | initialize (CU) | deposit (CU) | swap (CU) | withdraw (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|---:|
-| Quasar, this repository | 20028 | 17733 | 12073 | 17921 | 42624 |
-| the same, built with `debug` | 21246 | 19015 | 12962 | 19157 | 112432 |
+| Quasar, this repository | 20023 | 17733 | 12073 | 17921 | 42584 |
+| the same, built with `debug` | 21241 | 19015 | 12962 | 19157 | 112392 |
 
 ## On p-token
 
@@ -79,7 +79,7 @@ do associated token accounts go through it.
 
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 8565 | 6927 | 3152 | 28632 |
+| Quasar, this repository | 8565 | 6927 | 3152 | 28592 |
 | Quasar master (b0de7db) | 8557 | 6907 | 3115 | 41584 |
 
 What each instruction's compute units go to: the programs it calls, the

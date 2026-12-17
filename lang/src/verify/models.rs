@@ -70,7 +70,15 @@ pub fn is_on_curve(_: &[u8; 32]) -> bool {
 }
 
 /// Any value of the sysvar.
-pub fn sysvar(_: &Address, out: &mut [u8]) -> Result {
+pub fn sysvar(id: &Address, out: &mut [u8]) -> Result {
+    sysvar_at(id, 0, out)
+}
+
+/// Any bytes of the sysvar starting at `offset`.
+pub fn sysvar_at(_: &Address, offset: u64, out: &mut [u8]) -> Result {
+    if offset.checked_add(out.len() as u64).is_none() {
+        return Err(crate::ProgramError::InvalidArgument);
+    }
     for byte in out {
         *byte = kani::any();
     }

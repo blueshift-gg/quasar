@@ -1,52 +1,11 @@
-//! Sysvars, read in place from their account (`Sysvar<Clock>`) or copied
-//! through a syscall (`Clock::get()`).
+//! The `Rent` sysvar (`solana_rent::Rent`) and its instruction-scoped cache.
 
-use core::{cell::Cell, marker::PhantomData, ops::Deref};
+use core::cell::Cell;
 
 use zeropod::{Layout, ZeroPod};
 
-use crate::{
-    Address, Result,
-    error::Error,
-    input::{Checked, Entry, Privileges},
-    syscalls,
-    wrapper::{Wrapper, entry_accessors},
-};
-
-/// A sysvar's data, laid out as the runtime serializes it: little-endian
-/// fields, as zeropod stores them.
-pub trait SysvarData: Layout {
-    const ID: Address;
-
-    /// Copies the sysvar through `sol_get_sysvar`, without its account.
-    fn get() -> Result<Self> {
-        let size = Self::SIZE.expect("a sysvar has one size");
-        let mut bytes = [0; 64];
-        let bytes = &mut bytes[..size];
-        syscalls::sysvar(&Self::ID, bytes)?;
-        // SAFETY: the runtime wrote the sysvar, which is always valid.
-        Ok(Self::own(unsafe { Self::read(bytes) }))
-    }
-
-    /// Whether this is `Rent`, whose account `init` and settling read
-    /// instead of the syscall.
-    const IS_RENT: bool = false;
-}
-
-/// `solana_clock::Clock`.
-#[derive(ZeroPod, Clone, Copy, Debug, PartialEq, Eq)]
-#[zeropod(crate = zeropod)]
-pub struct Clock {
-    pub slot: u64,
-    pub epoch_start_timestamp: i64,
-    pub epoch: u64,
-    pub leader_schedule_epoch: u64,
-    pub unix_timestamp: i64,
-}
-
-impl SysvarData for Clock {
-    const ID: Address = Address::from_str_const("SysvarC1ock11111111111111111111111111111111");
-}
+use super::{FixedSysvar, SysvarData, get_fixed, sealed};
+use crate::{Address, Result, input::Entry};
 
 /// `solana_rent::Rent`.
 #[derive(ZeroPod, Clone, Copy, Debug, PartialEq)]
@@ -58,10 +17,19 @@ pub struct Rent {
     pub burn_percent: u8,
 }
 
+impl sealed::Sealed for Rent {}
+
 impl SysvarData for Rent {
     const ID: Address = Address::from_str_const("SysvarRent111111111111111111111111111111111");
-
+    const LEN: Option<usize> = Self::SIZE;
     const IS_RENT: bool = true;
+}
+
+impl FixedSysvar for Rent {
+    #[inline(always)]
+    fn get() -> Result<Self> {
+        get_fixed::<Self, 17>()
+    }
 }
 
 impl Rent {
@@ -126,46 +94,6 @@ impl RentSource {
         };
         self.read.set(Some(rent));
         Ok(rent)
-    }
-}
-
-/// The sysvar account of `S`, read in place.
-pub struct Sysvar<S>(Entry, PhantomData<S>);
-
-impl<S: SysvarData> Wrapper for Sysvar<S> {
-    const REQUIRES: Privileges = Privileges::NONE;
-    const LEN: Option<usize> = S::SIZE;
-
-    fn from_entry(entry: Entry, _: Checked) -> Result<Self> {
-        // The account at the sysvar's address holds it, and the runtime keeps
-        // it valid; the cursor checked its length.
-        if *entry.key() == S::ID { Ok(Self(entry, PhantomData)) } else { Err(Error::Sysvar.into()) }
-    }
-
-    fn why(entry: &Entry, name: &str) -> &'static str {
-        crate::error::head("Sysvar", name)
-            .text("is ")
-            .key(entry.key())
-            .text(", expected the sysvar ")
-            .key(&S::ID)
-            .log();
-        "its field takes a sysvar account: pass that sysvar's address"
-    }
-
-    fn rent_account(&self) -> Option<&Entry> {
-        S::IS_RENT.then_some(&self.0)
-    }
-
-    entry_accessors!();
-}
-
-impl<S: SysvarData> Deref for Sysvar<S> {
-    type Target = S::View;
-
-    fn deref(&self) -> &S::View {
-        // SAFETY: the account at the sysvar's address holds a valid `S`, which
-        // the runtime keeps, `S::SIZE` long.
-        unsafe { S::view_unchecked(self.0.data()) }
     }
 }
 

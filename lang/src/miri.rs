@@ -214,3 +214,235 @@ fn instruction_data_reads_the_declared_length_including_empty() {
         assert_eq!(data, vec![0; len]);
     }
 }
+
+fn with_keyed_accounts(accounts: &[(Address, &[u8])], run: impl FnOnce(&mut Cursor)) {
+    let bytes = 8 + accounts.iter().map(|(_, data)| entry_size(data.len())).sum::<usize>();
+    let mut input = vec![0u64; bytes / 8];
+    input[0] = accounts.len() as u64;
+    let base = input.as_mut_ptr().cast::<u8>();
+    let mut offset = 8;
+    for &(key, data) in accounts {
+        let header = Header {
+            dup: NOT_DUPLICATE,
+            is_signer: 0,
+            is_writable: 0,
+            executable: 0,
+            resize_delta: 0,
+            key,
+            owner: OWNER,
+            lamports: 1,
+            data_len: data.len() as u64,
+        };
+        // SAFETY: each aligned entry has a full header, data, reserve and rent epoch.
+        unsafe {
+            base.add(offset).cast::<Header>().write(header);
+            base.add(offset + size_of::<Header>())
+                .copy_from_nonoverlapping(data.as_ptr(), data.len());
+        }
+        offset += entry_size(data.len());
+    }
+    // SAFETY: the buffer follows ABIv1, stays alive through `run`, and has one cursor.
+    let mut cursor = unsafe { Cursor::new(base, &SystemProgram::ID) };
+    run(&mut cursor);
+}
+
+#[test]
+fn fixed_sysvars_load_in_place_and_reject_bad_length_or_key() {
+    use crate::{
+        error::Error,
+        sysvar::{
+            Clock, EpochRewards, EpochSchedule, FixedSysvar, LastRestartSlot, Rent, Sysvar,
+            SysvarData, test_hook::with_mock_sysvar,
+        },
+    };
+
+    let clock = Clock {
+        slot: 42,
+        epoch_start_timestamp: 100,
+        epoch: 3,
+        leader_schedule_epoch: 4,
+        unix_timestamp: 200,
+    };
+    let rent = Rent {
+        lamports_per_byte_year: 3480,
+        exemption_threshold: 2.0f64.to_bits(),
+        burn_percent: 50,
+    };
+    let schedule = EpochSchedule {
+        slots_per_epoch: 432_000,
+        leader_schedule_slot_offset: 432_000,
+        warmup: true,
+        first_normal_epoch: 14,
+        first_normal_slot: 524_256,
+    };
+    let rewards = EpochRewards {
+        distribution_starting_block_height: 10,
+        num_partitions: 64,
+        parent_blockhash: [0xCD; 32],
+        total_points: 999_999_999_999,
+        total_rewards: 500,
+        distributed_rewards: 250,
+        active: true,
+    };
+    let restart = LastRestartSlot { last_restart_slot: 777 };
+
+    let clock_bytes = zeropod::to_vec(&clock).unwrap();
+    let rent_bytes = zeropod::to_vec(&rent).unwrap();
+    let schedule_bytes = zeropod::to_vec(&schedule).unwrap();
+    let rewards_bytes = zeropod::to_vec(&rewards).unwrap();
+    let restart_bytes = zeropod::to_vec(&restart).unwrap();
+
+    with_keyed_accounts(
+        &[
+            (Clock::ID, &clock_bytes),
+            (Rent::ID, &rent_bytes),
+            (EpochSchedule::ID, &schedule_bytes),
+            (EpochRewards::ID, &rewards_bytes),
+            (LastRestartSlot::ID, &restart_bytes),
+        ],
+        |cursor| {
+            let c = cursor.load::<Sysvar<Clock>>(false).unwrap();
+            let r = cursor.load::<Sysvar<Rent>>(false).unwrap();
+            let es = cursor.load::<Sysvar<EpochSchedule>>(false).unwrap();
+            let er = cursor.load::<Sysvar<EpochRewards>>(false).unwrap();
+            let lrs = cursor.load::<Sysvar<LastRestartSlot>>(false).unwrap();
+            assert_eq!(c.to_owned(), clock);
+            assert_eq!(r.to_owned(), rent);
+            assert_eq!(es.to_owned(), schedule);
+            assert_eq!(es.get_epoch(524_256), 14);
+            assert_eq!(er.to_owned(), rewards);
+            assert_eq!(lrs.to_owned(), restart);
+        },
+    );
+
+    // Wrong length is rejected by the cursor before deref is reachable.
+    with_keyed_accounts(&[(EpochRewards::ID, &[0; 80])], |cursor| {
+        assert_eq!(
+            cursor.load::<Sysvar<EpochRewards>>(false).err(),
+            Some(Error::DataLength.into())
+        );
+    });
+    // Wrong key is rejected even with matching length.
+    with_keyed_accounts(&[(Address::new_from_array([9; 32]), &restart_bytes)], |cursor| {
+        assert_eq!(cursor.load::<Sysvar<LastRestartSlot>>(false).err(), Some(Error::Sysvar.into()));
+    });
+
+    // Syscall paths under Miri (including 81-byte EpochRewards).
+    assert_eq!(with_mock_sysvar(Clock::ID, &clock_bytes, Clock::get).unwrap(), clock);
+    assert_eq!(with_mock_sysvar(Rent::ID, &rent_bytes, Rent::get).unwrap(), rent);
+    assert_eq!(
+        with_mock_sysvar(EpochSchedule::ID, &schedule_bytes, EpochSchedule::get).unwrap(),
+        schedule
+    );
+    assert_eq!(
+        with_mock_sysvar(EpochRewards::ID, &rewards_bytes, EpochRewards::get).unwrap(),
+        rewards
+    );
+    assert_eq!(
+        with_mock_sysvar(LastRestartSlot::ID, &restart_bytes, LastRestartSlot::get).unwrap(),
+        restart
+    );
+}
+
+#[test]
+fn variable_sysvars_load_in_place_and_through_syscalls_under_miri() {
+    use crate::{
+        error::Error,
+        sysvar::{
+            Instructions, SlotHash, SlotHashes, StakeHistory, StakeHistoryEntry,
+            StakeHistoryRecord, Sysvar, SysvarData, test_hook::with_mock_sysvar,
+        },
+    };
+
+    // Build a 1-instruction Instructions buffer.
+    let prog = Address::new_from_array([3; 32]);
+    let acct = Address::new_from_array([4; 32]);
+    let mut ix_bytes = Vec::new();
+    ix_bytes.extend_from_slice(&1u16.to_le_bytes()); // num_instructions = 1
+    ix_bytes.extend_from_slice(&4u16.to_le_bytes()); // offset[0] = 4
+    ix_bytes.extend_from_slice(&1u16.to_le_bytes()); // num_accounts = 1
+    ix_bytes.push(0b11); // signer + writable
+    ix_bytes.extend_from_slice(acct.as_ref());
+    ix_bytes.extend_from_slice(prog.as_ref());
+    ix_bytes.extend_from_slice(&3u16.to_le_bytes());
+    ix_bytes.extend_from_slice(b"abc");
+    ix_bytes.extend_from_slice(&0u16.to_le_bytes()); // current_index = 0
+
+    // Build a 2-entry SlotHashes buffer.
+    let mut sh_bytes = Vec::new();
+    sh_bytes.extend_from_slice(&2u64.to_le_bytes());
+    sh_bytes.extend_from_slice(&200u64.to_le_bytes());
+    sh_bytes.extend_from_slice(&[0x22; 32]);
+    sh_bytes.extend_from_slice(&100u64.to_le_bytes());
+    sh_bytes.extend_from_slice(&[0x11; 32]);
+
+    // Build a 2-entry StakeHistory buffer with a gap (epochs 10 and 7).
+    let e10 = StakeHistoryEntry { effective: 1000, activating: 10, deactivating: 1 };
+    let e7 = StakeHistoryEntry { effective: 700, activating: 7, deactivating: 0 };
+    let mut stake_bytes = Vec::new();
+    stake_bytes.extend_from_slice(&2u64.to_le_bytes());
+    for (epoch, entry) in [(10u64, e10), (7u64, e7)] {
+        stake_bytes.extend_from_slice(&epoch.to_le_bytes());
+        stake_bytes.extend_from_slice(&entry.effective.to_le_bytes());
+        stake_bytes.extend_from_slice(&entry.activating.to_le_bytes());
+        stake_bytes.extend_from_slice(&entry.deactivating.to_le_bytes());
+    }
+
+    with_keyed_accounts(
+        &[
+            (Instructions::ID, &ix_bytes),
+            (SlotHashes::ID, &sh_bytes),
+            (StakeHistory::ID, &stake_bytes),
+        ],
+        |cursor| {
+            let ixs = cursor.load::<Sysvar<Instructions>>(false).unwrap();
+            let sh = cursor.load::<Sysvar<SlotHashes>>(false).unwrap();
+            let stake = cursor.load::<Sysvar<StakeHistory>>(false).unwrap();
+
+            assert_eq!(ixs.len().unwrap(), 1);
+            assert_eq!(ixs.current_index().unwrap(), 0);
+            let cur = ixs.current_instruction().unwrap();
+            assert_eq!(*cur.program_id(), prog);
+            assert_eq!(cur.data(), b"abc");
+            let meta = cur.account_at(0).unwrap();
+            assert!(meta.is_signer() && meta.is_writable() && *meta.pubkey() == acct);
+
+            assert_eq!(sh.len().unwrap(), 2);
+            assert_eq!(sh.get_hash(200).unwrap(), Some([0x22; 32]));
+            assert_eq!(sh.get_hash(100).unwrap(), Some([0x11; 32]));
+            assert_eq!(sh.get_hash(150).unwrap(), None);
+
+            assert_eq!(stake.len().unwrap(), 2);
+            assert_eq!(stake.get_entry(10).unwrap(), Some(e10));
+            assert_eq!(stake.get_entry(7).unwrap(), Some(e7));
+            assert_eq!(stake.get_entry(9).unwrap(), None);
+        },
+    );
+
+    // Wrong key rejected for variable-length sysvars.
+    with_keyed_accounts(&[(Address::new_from_array([8; 32]), &ix_bytes)], |cursor| {
+        assert_eq!(cursor.load::<Sysvar<Instructions>>(false).err(), Some(Error::Sysvar.into()));
+    });
+
+    // Offset syscall reads under Miri.
+    with_mock_sysvar(SlotHashes::ID, &sh_bytes, || {
+        assert_eq!(SlotHashes::count().unwrap(), 2);
+        assert_eq!(
+            SlotHashes::entry_at(1).unwrap(),
+            Some(SlotHash { slot: 100, hash: [0x11; 32] })
+        );
+        assert_eq!(SlotHashes::entry_at(2).unwrap(), None);
+        assert_eq!(SlotHashes::get_hash(100).unwrap(), Some([0x11; 32]));
+        assert_eq!(SlotHashes::get_hash(99).unwrap(), None);
+    });
+    with_mock_sysvar(StakeHistory::ID, &stake_bytes, || {
+        assert_eq!(StakeHistory::count().unwrap(), 2);
+        assert_eq!(
+            StakeHistory::record_at(1).unwrap(),
+            Some(StakeHistoryRecord { epoch: 7, entry: e7 })
+        );
+        assert_eq!(StakeHistory::record_at(2).unwrap(), None);
+        assert_eq!(StakeHistory::get_entry(7).unwrap(), Some(e7));
+        assert_eq!(StakeHistory::get_entry(11).unwrap(), None);
+    });
+}
