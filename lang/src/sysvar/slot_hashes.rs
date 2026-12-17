@@ -44,6 +44,9 @@ impl SlotHashes {
 
     /// Parses a raw `SlotHashes` buffer into a zero-copy view, validating the
     /// entry count and backing slice length once.
+    ///
+    /// Lookup methods (`position`, `get_hash`) assume entries are sorted in
+    /// descending slot order, as maintained by the Solana runtime.
     pub fn from_bytes(data: &[u8]) -> Result<SlotHashesView<'_>> {
         let header = data.get(..HEADER_SIZE).ok_or(ProgramError::InvalidAccountData)?;
         let count_u64 =
@@ -77,34 +80,23 @@ impl SlotHashes {
         if index >= count {
             return Ok(None);
         }
-        let offset = (HEADER_SIZE + index * ENTRY_SIZE) as u64;
-        let mut buf = [0u8; ENTRY_SIZE];
-        syscalls::sysvar_at(&Self::ID, offset, &mut buf)?;
-        let slot =
-            u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&buf[8..ENTRY_SIZE]);
-        Ok(Some(SlotHash { slot, hash }))
+        Ok(Some(read_entry_syscall(index)?))
     }
 
     /// Binary-searches `SlotHashes` for `slot` via partial `sol_get_sysvar`
     /// reads, returning its 32-byte hash if present.
+    ///
+    /// Each probe reads the full 40-byte entry so a match avoids an extra
+    /// syscall (~100 CU saved on hits at zero extra byte cost per probe).
     pub fn get_hash(slot: u64) -> Result<Option<[u8; 32]>> {
         let mut lo = 0usize;
         let mut hi = Self::count()?;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let entry_offset = (HEADER_SIZE + mid * ENTRY_SIZE) as u64;
-            let mut slot_buf = [0u8; 8];
-            syscalls::sysvar_at(&Self::ID, entry_offset, &mut slot_buf)?;
-            let mid_slot = u64::from_le_bytes(slot_buf);
+            let entry = read_entry_syscall(mid)?;
             // Entries are sorted in descending slot order.
-            match slot.cmp(&mid_slot) {
-                Ordering::Equal => {
-                    let mut hash = [0u8; 32];
-                    syscalls::sysvar_at(&Self::ID, entry_offset + 8, &mut hash)?;
-                    return Ok(Some(hash));
-                }
+            match slot.cmp(&entry.slot) {
+                Ordering::Equal => return Ok(Some(entry.hash)),
                 Ordering::Greater => hi = mid,
                 Ordering::Less => lo = mid + 1,
             }
@@ -239,6 +231,17 @@ impl Sysvar<SlotHashes> {
     }
 }
 
+#[inline(always)]
+fn read_entry_syscall(index: usize) -> Result<SlotHash> {
+    let offset = (HEADER_SIZE + index * ENTRY_SIZE) as u64;
+    let mut buf = [0u8; ENTRY_SIZE];
+    syscalls::sysvar_at(&SlotHashes::ID, offset, &mut buf)?;
+    let slot = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&buf[8..ENTRY_SIZE]);
+    Ok(SlotHash { slot, hash })
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
@@ -340,6 +343,33 @@ mod proofs {
             let _ = view.get(idx);
             let slot: u64 = kani::any();
             let _ = view.get_hash(slot);
+        }
+    }
+
+    #[kani::proof]
+    fn slot_hashes_syscall_helpers_never_panic() {
+        let count: usize = kani::any();
+        kani::assume(count <= 2);
+        let idx: usize = kani::any();
+        if idx < count {
+            let _ = read_entry_syscall(idx);
+        }
+        let slot: u64 = kani::any();
+        let mut lo = 0usize;
+        let mut hi = count;
+        for _ in 0..2 {
+            if lo >= hi {
+                break;
+            }
+            let mid = lo + (hi - lo) / 2;
+            match read_entry_syscall(mid) {
+                Ok(entry) => match slot.cmp(&entry.slot) {
+                    Ordering::Equal => break,
+                    Ordering::Greater => hi = mid,
+                    Ordering::Less => lo = mid + 1,
+                },
+                Err(_) => break,
+            }
         }
     }
 }

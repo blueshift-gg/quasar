@@ -254,7 +254,7 @@ fn instructions_sysvar_introspects_relative_instructions() {
     let mut t = Test::new(ID, "features");
     let payer = t.wallet(1_000_000_000);
 
-    // Encode a 3-instruction buffer with current_index = 1.
+    // Encode a 3-instruction buffer (Agave sets current_index = 0 on single-instruction execution).
     let mut raw = Vec::new();
     raw.extend_from_slice(&3u16.to_le_bytes());
     raw.resize(2 + 6, 0);
@@ -281,6 +281,118 @@ fn instructions_sysvar_introspects_relative_instructions() {
         .return_data()
         .to_vec();
     assert_eq!(report, vec![3, 0, 0x11, 0x22, 0x33, 0b01, 0b10, 0xAA, 0xCC, 1]);
+}
+
+#[test]
+fn instructions_sysvar_runtime_meta_flags_match_agave() {
+    use quasar_lang::sysvar::{Instructions, SysvarData};
+
+    let mut t = Test::new(ID, "features");
+    let payer = t.wallet(1_000_000_000);
+    let signer_only = t.wallet(1_000_000);
+    let writable_only = t.wallet(1_000_000);
+
+    // Do not call t.set(Instructions::ID, ...) so Mollusk synthesizes the sysvar from the message.
+    let flags = t
+        .run(features::introspect_flags::instruction(
+            (payer, signer_only, writable_only, Instructions::ID),
+            (),
+        ))
+        .succeeds()
+        .return_data()
+        .to_vec();
+    assert_eq!(flags, vec![0b11, 0b01, 0b10, 0b00]);
+}
+
+#[test]
+fn epoch_schedule_helpers_match_solana_sdk_across_schedules() {
+    use quasar_lang::sysvar::EpochSchedule;
+
+    let mut t = Test::new(ID, "features");
+    let configs = [
+        (32u64, 32u64, true),
+        (33, 16, true),
+        (64, 32, true),
+        (100, 50, true),
+        (512, 256, true),
+        (432_000, 432_000, true),
+        (432_000, 432_000, false),
+        (128, 64, false),
+    ];
+
+    for (slots_per_epoch, offset, warmup) in configs {
+        let sdk = &mut t.runtime().sysvars.epoch_schedule;
+        sdk.slots_per_epoch = slots_per_epoch;
+        sdk.leader_schedule_slot_offset = offset;
+        sdk.warmup = warmup;
+        if warmup {
+            let pow2 = slots_per_epoch.next_power_of_two();
+            sdk.first_normal_epoch =
+                u64::from(pow2.trailing_zeros().saturating_sub(32u64.trailing_zeros()));
+            sdk.first_normal_slot = pow2.saturating_sub(32);
+        } else {
+            sdk.first_normal_epoch = 0;
+            sdk.first_normal_slot = 0;
+        }
+        let q = EpochSchedule {
+            slots_per_epoch: sdk.slots_per_epoch,
+            leader_schedule_slot_offset: sdk.leader_schedule_slot_offset,
+            warmup: sdk.warmup,
+            first_normal_epoch: sdk.first_normal_epoch,
+            first_normal_slot: sdk.first_normal_slot,
+        };
+
+        let sample_slots = [
+            0,
+            1,
+            31,
+            32,
+            33,
+            95,
+            96,
+            sdk.first_normal_slot.saturating_sub(1),
+            sdk.first_normal_slot,
+            sdk.first_normal_slot.saturating_add(1),
+            sdk.first_normal_slot.saturating_add(slots_per_epoch),
+            sdk.first_normal_slot.saturating_add(slots_per_epoch * 3 + 7),
+        ];
+        for slot in sample_slots {
+            assert_eq!(q.get_epoch(slot), sdk.get_epoch(slot), "slot={slot}");
+            assert_eq!(
+                q.get_epoch_and_slot_index(slot),
+                sdk.get_epoch_and_slot_index(slot),
+                "slot={slot}"
+            );
+            assert_eq!(
+                q.get_leader_schedule_epoch(slot),
+                sdk.get_leader_schedule_epoch(slot),
+                "slot={slot}"
+            );
+        }
+
+        let sample_epochs = [
+            0,
+            1,
+            2,
+            sdk.first_normal_epoch.saturating_sub(1),
+            sdk.first_normal_epoch,
+            sdk.first_normal_epoch.saturating_add(1),
+            sdk.first_normal_epoch.saturating_add(5),
+        ];
+        for epoch in sample_epochs {
+            assert_eq!(q.get_slots_in_epoch(epoch), sdk.get_slots_in_epoch(epoch), "epoch={epoch}");
+            assert_eq!(
+                q.get_first_slot_in_epoch(epoch),
+                sdk.get_first_slot_in_epoch(epoch),
+                "epoch={epoch}"
+            );
+            assert_eq!(
+                q.get_last_slot_in_epoch(epoch),
+                sdk.get_last_slot_in_epoch(epoch),
+                "epoch={epoch}"
+            );
+        }
+    }
 }
 
 #[test]

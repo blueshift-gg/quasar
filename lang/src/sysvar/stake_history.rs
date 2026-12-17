@@ -57,6 +57,9 @@ impl StakeHistory {
 
     /// Parses a raw `StakeHistory` buffer into a zero-copy view, validating the
     /// entry count and backing slice length once.
+    ///
+    /// `get_entry` assumes records are sorted in descending epoch order, as
+    /// maintained by the Solana runtime.
     pub fn from_bytes(data: &[u8]) -> Result<StakeHistoryView<'_>> {
         let header = data.get(..HEADER_SIZE).ok_or(ProgramError::InvalidAccountData)?;
         let count_u64 =
@@ -90,39 +93,41 @@ impl StakeHistory {
         if index >= count {
             return Ok(None);
         }
-        let offset = (HEADER_SIZE + index * ENTRY_SIZE) as u64;
-        let mut buf = [0u8; ENTRY_SIZE];
-        syscalls::sysvar_at(&Self::ID, offset, &mut buf)?;
-        Ok(Some(decode_record(&buf)))
+        Ok(Some(read_record_syscall(index)?))
     }
 
     /// Looks up the [`StakeHistoryEntry`] for `epoch` via partial
     /// `sol_get_sysvar` reads.
     ///
     /// Probes the contiguous O(1) index (`latest_epoch - epoch`) first and falls
-    /// back to binary search if epochs have gaps.
+    /// back to binary search if epochs have gaps, verifying the matched epoch
+    /// (unlike `solana_stake_history::StakeHistory::get`, which indexes directly
+    /// by `latest - epoch` and can return a different epoch's entry on gaps).
+    /// Each probe reads the full 32-byte record so a hit avoids an extra syscall.
     pub fn get_entry(epoch: u64) -> Result<Option<StakeHistoryEntry>> {
         let count = Self::count()?;
         if count == 0 {
             return Ok(None);
         }
 
-        // Read the latest epoch (index 0).
-        let latest = read_epoch_syscall(0)?;
-        if epoch > latest {
+        // Read the full latest record (index 0): 2 syscalls total on latest hit.
+        let latest = read_record_syscall(0)?;
+        if epoch > latest.epoch {
             return Ok(None);
         }
-        if epoch == latest {
-            return Ok(Some(read_entry_syscall(0)?));
+        if epoch == latest.epoch {
+            return Ok(Some(latest.entry));
         }
 
-        // Contiguous O(1) hint: when epochs are consecutive, `latest - epoch` is exact.
-        let diff = latest - epoch;
+        // Contiguous O(1) hint: 3 syscalls total when epochs are consecutive.
+        let diff = latest.epoch - epoch;
         if let Ok(hint) = usize::try_from(diff)
             && hint < count
-            && read_epoch_syscall(hint)? == epoch
         {
-            return Ok(Some(read_entry_syscall(hint)?));
+            let hinted = read_record_syscall(hint)?;
+            if hinted.epoch == epoch {
+                return Ok(Some(hinted.entry));
+            }
         }
 
         // Fallback binary search over `[1..count]` in descending epoch order.
@@ -130,9 +135,9 @@ impl StakeHistory {
         let mut hi = count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let mid_epoch = read_epoch_syscall(mid)?;
-            match epoch.cmp(&mid_epoch) {
-                Ordering::Equal => return Ok(Some(read_entry_syscall(mid)?)),
+            let rec = read_record_syscall(mid)?;
+            match epoch.cmp(&rec.epoch) {
+                Ordering::Equal => return Ok(Some(rec.entry)),
                 Ordering::Greater => hi = mid,
                 Ordering::Less => lo = mid + 1,
             }
@@ -172,8 +177,9 @@ impl<'a> StakeHistoryView<'a> {
 
     /// Looks up the [`StakeHistoryEntry`] for `epoch`.
     ///
-    /// Probes the contiguous O(1) index (`latest_epoch - epoch`) first and falls
-    /// back to binary search over descending epochs if there are gaps.
+    /// Assumes descending epoch order, probes the contiguous O(1) index
+    /// (`latest_epoch - epoch`) first, and falls back to binary search when
+    /// epochs have gaps (verifying epoch equality rather than indexing blindly).
     pub fn get_entry(&self, epoch: u64) -> Option<StakeHistoryEntry> {
         if self.count == 0 {
             return None;
@@ -275,19 +281,11 @@ impl Sysvar<StakeHistory> {
 }
 
 #[inline(always)]
-fn read_epoch_syscall(index: usize) -> Result<u64> {
+fn read_record_syscall(index: usize) -> Result<StakeHistoryRecord> {
     let offset = (HEADER_SIZE + index * ENTRY_SIZE) as u64;
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; ENTRY_SIZE];
     syscalls::sysvar_at(&StakeHistory::ID, offset, &mut buf)?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-#[inline(always)]
-fn read_entry_syscall(index: usize) -> Result<StakeHistoryEntry> {
-    let offset = (HEADER_SIZE + index * ENTRY_SIZE + 8) as u64;
-    let mut buf = [0u8; 24];
-    syscalls::sysvar_at(&StakeHistory::ID, offset, &mut buf)?;
-    Ok(decode_entry(&buf))
+    Ok(decode_record(&buf))
 }
 
 #[inline(always)]
@@ -422,6 +420,44 @@ mod proofs {
             let _ = view.get(idx);
             let epoch: u64 = kani::any();
             let _ = view.get_entry(epoch);
+        }
+    }
+
+    #[kani::proof]
+    fn stake_history_syscall_helpers_never_panic() {
+        let count: usize = kani::any();
+        kani::assume(count <= 2);
+        let idx: usize = kani::any();
+        if idx < count {
+            let _ = read_record_syscall(idx);
+        }
+        let epoch: u64 = kani::any();
+        if count > 0
+            && let Ok(latest) = read_record_syscall(0)
+            && epoch < latest.epoch
+        {
+            let diff = latest.epoch - epoch;
+            if let Ok(hint) = usize::try_from(diff)
+                && hint < count
+            {
+                let _ = read_record_syscall(hint);
+            }
+            let mut lo = 1usize;
+            let mut hi = count;
+            for _ in 0..2 {
+                if lo >= hi {
+                    break;
+                }
+                let mid = lo + (hi - lo) / 2;
+                match read_record_syscall(mid) {
+                    Ok(rec) => match epoch.cmp(&rec.epoch) {
+                        Ordering::Equal => break,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Less => lo = mid + 1,
+                    },
+                    Err(_) => break,
+                }
+            }
         }
     }
 }

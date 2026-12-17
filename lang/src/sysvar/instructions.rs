@@ -75,9 +75,10 @@ impl<'a> InstructionsView<'a> {
         u16::from_le_bytes([self.data[start], self.data[start + 1]])
     }
 
-    /// Loads the instruction at `index`, validating that its offset table
-    /// entries are monotonic, follow the offset table, and stay strictly before
-    /// the next record (and before the 2-byte `current_index` trailer).
+    /// Loads the instruction at `index`, validating that its offset and
+    /// neighboring offset-table entries are strictly increasing, follow the
+    /// offset table, and stay strictly before the next record (and before the
+    /// 2-byte `current_index` trailer).
     pub fn instruction_at(&self, index: usize) -> Result<IntrospectedInstruction<'a>> {
         if index >= self.num_instructions {
             return Err(ProgramError::InvalidArgument);
@@ -87,9 +88,15 @@ impl<'a> InstructionsView<'a> {
         if start < self.header_end || start > self.body.len() {
             return Err(ProgramError::InvalidAccountData);
         }
+        if index > 0 {
+            let prev_start = usize::from(read_u16(self.body, offset_pos - 2)?);
+            if prev_start < self.header_end || prev_start >= start {
+                return Err(ProgramError::InvalidAccountData);
+            }
+        }
         let record_end = if index + 1 < self.num_instructions {
             let next_start = usize::from(read_u16(self.body, offset_pos + 2)?);
-            if next_start < start || next_start > self.body.len() {
+            if next_start <= start || next_start > self.body.len() {
                 return Err(ProgramError::InvalidAccountData);
             }
             next_start
@@ -207,7 +214,7 @@ impl IntrospectedAccountMeta {
         (self.flags & IS_SIGNER_FLAG) != 0
     }
 
-    /// Whether the account is writable in this instruction.
+    /// Whether the account is writable in the transaction.
     pub fn is_writable(&self) -> bool {
         (self.flags & IS_WRITABLE_FLAG) != 0
     }
@@ -406,24 +413,22 @@ mod tests {
         let view = Instructions::from_bytes(&cross).unwrap();
         assert_eq!(view.instruction_at(0), Err(ProgramError::InvalidAccountData));
 
-        // Duplicate offsets (next_start == start -> 0-byte record) and non-monotonic offsets.
+        // Duplicate and reversed offsets are rejected for every index (including the last).
         let mut dup = encode_instructions(&[(prog, &[], b"a"), (prog, &[], b"b")], 0);
         let second_start = [dup[4], dup[5]];
         dup[2..4].copy_from_slice(&second_start);
-        assert_eq!(
-            Instructions::from_bytes(&dup).unwrap().instruction_at(0),
-            Err(ProgramError::InvalidAccountData)
-        );
+        let dup_view = Instructions::from_bytes(&dup).unwrap();
+        assert_eq!(dup_view.instruction_at(0), Err(ProgramError::InvalidAccountData));
+        assert_eq!(dup_view.instruction_at(1), Err(ProgramError::InvalidAccountData));
 
         let mut reversed = encode_instructions(&[(prog, &[], b"a"), (prog, &[], b"b")], 0);
         let s0 = [reversed[2], reversed[3]];
         let s1 = [reversed[4], reversed[5]];
         reversed[2..4].copy_from_slice(&s1);
         reversed[4..6].copy_from_slice(&s0);
-        assert_eq!(
-            Instructions::from_bytes(&reversed).unwrap().instruction_at(0),
-            Err(ProgramError::InvalidAccountData)
-        );
+        let reversed_view = Instructions::from_bytes(&reversed).unwrap();
+        assert_eq!(reversed_view.instruction_at(0), Err(ProgramError::InvalidAccountData));
+        assert_eq!(reversed_view.instruction_at(1), Err(ProgramError::InvalidAccountData));
 
         // Offset pointing inside header table.
         let mut in_header = encode_instructions(&[(prog, &[], b"a")], 0);
@@ -440,10 +445,12 @@ mod proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(3)]
     fn instructions_parser_never_panics_and_respects_trailer() {
+        // 80 bytes fits a complete instruction with 1 account meta (2 + 2 + 2 + 33 + 32 + 2 + 1 + 2 = 76).
         let len: usize = kani::any();
-        kani::assume(len <= 64);
-        let raw: [u8; 64] = kani::any();
+        kani::assume(len <= 80);
+        let raw: [u8; 80] = kani::any();
         let data = &raw[..len];
 
         if let Ok(view) = Instructions::from_bytes(data) {
@@ -461,6 +468,8 @@ mod proofs {
                 }
                 let acct_idx: usize = kani::any();
                 let _ = ix.account_at(acct_idx);
+                let mut iter = ix.accounts();
+                let _ = iter.next();
             }
 
             let offset: i64 = kani::any();

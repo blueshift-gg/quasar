@@ -211,6 +211,16 @@ pub struct IntrospectMulti {
 }
 
 #[derive(Accounts)]
+pub struct IntrospectFlags {
+    #[account(mut)]
+    pub payer: Signer,
+    pub signer_only: Signer,
+    #[account(mut)]
+    pub writable_only: UncheckedAccount,
+    pub instructions: Sysvar<Instructions>,
+}
+
+#[derive(Accounts)]
 pub struct CreateNote {
     #[account(mut)]
     pub payer: Signer,
@@ -781,6 +791,20 @@ mod features {
         report[8] = ix2.data().first().copied().unwrap_or(0);
         report[9] = u8::from(neg_rejected);
         set_return_data(&report);
+        Ok(())
+    }
+
+    /// Reports the runtime-synthesized account-meta flags for all 4 accounts
+    /// (signer+writable, signer-only, writable-only, read-only sysvar).
+    #[instruction(34)]
+    pub fn introspect_flags(ctx: Ctx<IntrospectFlags>) -> Result<()> {
+        let cur = ctx.accounts.instructions.current_instruction()?;
+        let mut flags = [0u8; 4];
+        for (i, slot) in flags.iter_mut().enumerate() {
+            let meta = cur.account_at(i).ok_or(ProgramError::InvalidAccountData)?;
+            *slot = u8::from(meta.is_signer()) | (u8::from(meta.is_writable()) << 1);
+        }
+        set_return_data(&flags);
         Ok(())
     }
 }

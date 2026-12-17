@@ -101,8 +101,9 @@ pub(crate) fn get_fixed<S: FixedSysvar, const N: usize>() -> Result<S> {
     }
     let mut bytes = [0u8; N];
     syscalls::sysvar(&S::ID, &mut bytes)?;
-    // SAFETY: the runtime wrote `N == S::SIZE` bytes of the sysvar, which is
-    // always valid.
+    // SAFETY: the runtime wrote `N == S::SIZE` bytes of the sysvar in its
+    // canonical layout (including `0 | 1` for `bool` fields); `zeropod`'s
+    // unchecked `bool::read` also decodes `*b != 0` without UB.
     Ok(S::own(unsafe { S::read(&bytes) }))
 }
 
@@ -147,7 +148,9 @@ impl<S: FixedSysvar> Deref for Sysvar<S> {
             );
         }
         // SAFETY: `S` is a sealed fixed-size sysvar whose `Wrapper::LEN == S::SIZE`
-        // was verified by the cursor, and the runtime keeps the account at `S::ID` valid.
+        // was verified by the cursor, and the runtime maintains canonical bytes
+        // at `S::ID` (`zeropod`'s unchecked `bool::read` also decodes `*b != 0`
+        // without UB).
         unsafe { S::view_unchecked(self.0.data()) }
     }
 }

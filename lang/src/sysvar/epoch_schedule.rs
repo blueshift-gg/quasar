@@ -269,9 +269,16 @@ mod proofs {
     fn epoch_schedule_helpers_never_panic() {
         // Use a power-of-two (or zero) `slots_per_epoch` so division/remainder
         // stays fast in CBMC while exercising all warmup, zero, and overflow branches.
+        let use_default: bool = kani::any();
         let shift: u8 = kani::any();
         kani::assume(shift <= 64);
-        let slots_per_epoch = if shift == 64 { 0 } else { 1u64 << shift };
+        let slots_per_epoch = if use_default {
+            DEFAULT_SLOTS_PER_EPOCH
+        } else if shift == 64 {
+            0
+        } else {
+            1u64 << shift
+        };
         let schedule = EpochSchedule {
             slots_per_epoch,
             leader_schedule_slot_offset: kani::any(),
