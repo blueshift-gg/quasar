@@ -131,7 +131,7 @@ outcomes and state; the benchmark shows what the difference costs.
 
 | To change | Look in |
 |---|---|
-| how an account is checked | its wrapper in `wrapper.rs`, `account.rs` or `sysvar.rs` |
+| how an account is checked | its wrapper in `wrapper.rs`, `account.rs` or `sysvar/` |
 | the constraint grammar | `derive/src/accounts.rs`, `parse_constraints` and `checks` |
 | what a call does | `cpi.rs`; System calls in `system.rs`; Token calls in `spl/src/token.rs` |
 | generated client code and the IDL | `client.rs`, `field.rs` and `derive/src/program.rs` |

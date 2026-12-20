@@ -113,6 +113,23 @@ mod sbf {
             unsafe { sol_get_sysvar(id.as_ref().as_ptr(), out.as_mut_ptr(), 0, out.len() as u64) };
         if status == 0 { Ok(()) } else { Err(ProgramError::UnsupportedSysvar) }
     }
+
+    /// Reads `out.len()` bytes of a sysvar starting at `offset`.
+    pub fn sysvar_at(id: &Address, offset: u64, out: &mut [u8]) -> Result {
+        // Agave aborts execution if `offset + length` overflows `u64`.
+        if offset.checked_add(out.len() as u64).is_none() {
+            return Err(ProgramError::InvalidArgument);
+        }
+        // SAFETY: the syscall writes `out.len()` bytes into `out`.
+        let status = unsafe {
+            sol_get_sysvar(id.as_ref().as_ptr(), out.as_mut_ptr(), offset, out.len() as u64)
+        };
+        match status {
+            0 => Ok(()),
+            1 => Err(ProgramError::InvalidArgument),
+            _ => Err(ProgramError::UnsupportedSysvar),
+        }
+    }
 }
 
 #[cfg(all(not(target_os = "solana"), not(kani)))]
@@ -171,7 +188,16 @@ mod host {
         crate::pda::is_on_curve(bytes)
     }
 
-    pub fn sysvar(_: &Address, _: &mut [u8]) -> Result {
+    pub fn sysvar(id: &Address, out: &mut [u8]) -> Result {
+        sysvar_at(id, 0, out)
+    }
+
+    pub fn sysvar_at(id: &Address, offset: u64, out: &mut [u8]) -> Result {
+        #[cfg(test)]
+        if let Some(hook) = crate::sysvar::test_hook::SYSVAR.get() {
+            return hook(id, offset, out);
+        }
+        let _ = (id, offset, out);
         unreachable!("syscalls run only on the SBF build")
     }
 }
