@@ -76,9 +76,13 @@ impl<'a> InstructionsView<'a> {
     }
 
     /// Loads the instruction at `index`, validating that its offset and
-    /// neighboring offset-table entries are strictly increasing, follow the
-    /// offset table, and stay strictly before the next record (and before the
-    /// 2-byte `current_index` trailer).
+    /// immediate neighboring offset-table entries (`index - 1`, `index + 1`)
+    /// are strictly increasing, follow the offset table, and stay strictly
+    /// before the next record and the 2-byte `current_index` trailer.
+    ///
+    /// Validation is O(1) and local to `index` (it does not scan unrelated
+    /// entries in the table), and undeclared trailing bytes within a record
+    /// are ignored, matching Agave's parser semantics.
     pub fn instruction_at(&self, index: usize) -> Result<IntrospectedInstruction<'a>> {
         if index >= self.num_instructions {
             return Err(ProgramError::InvalidArgument);
@@ -429,6 +433,17 @@ mod tests {
         let reversed_view = Instructions::from_bytes(&reversed).unwrap();
         assert_eq!(reversed_view.instruction_at(0), Err(ProgramError::InvalidAccountData));
         assert_eq!(reversed_view.instruction_at(1), Err(ProgramError::InvalidAccountData));
+
+        // Three-entry table with a reversed trailing pair: indices touching the reversal fail.
+        let mut three =
+            encode_instructions(&[(prog, &[], b"a"), (prog, &[], b"b"), (prog, &[], b"c")], 0);
+        let o1 = [three[4], three[5]];
+        let o2 = [three[6], three[7]];
+        three[4..6].copy_from_slice(&o2);
+        three[6..8].copy_from_slice(&o1);
+        let three_view = Instructions::from_bytes(&three).unwrap();
+        assert_eq!(three_view.instruction_at(1), Err(ProgramError::InvalidAccountData));
+        assert_eq!(three_view.instruction_at(2), Err(ProgramError::InvalidAccountData));
 
         // Offset pointing inside header table.
         let mut in_header = encode_instructions(&[(prog, &[], b"a")], 0);

@@ -89,11 +89,7 @@ impl StakeHistory {
     /// Reads the record at `index` via `sol_get_sysvar`, or `Ok(None)` if
     /// `index >= count()`.
     pub fn record_at(index: usize) -> Result<Option<StakeHistoryRecord>> {
-        let count = Self::count()?;
-        if index >= count {
-            return Ok(None);
-        }
-        Ok(Some(read_record_syscall(index)?))
+        record_at_syscall(Self::count()?, index)
     }
 
     /// Looks up the [`StakeHistoryEntry`] for `epoch` via partial
@@ -105,44 +101,8 @@ impl StakeHistory {
     /// by `latest - epoch` and can return a different epoch's entry on gaps).
     /// Each probe reads the full 32-byte record so a hit avoids an extra syscall.
     pub fn get_entry(epoch: u64) -> Result<Option<StakeHistoryEntry>> {
-        let count = Self::count()?;
-        if count == 0 {
-            return Ok(None);
-        }
-
-        // Read the full latest record (index 0): 2 syscalls total on latest hit.
-        let latest = read_record_syscall(0)?;
-        if epoch > latest.epoch {
-            return Ok(None);
-        }
-        if epoch == latest.epoch {
-            return Ok(Some(latest.entry));
-        }
-
-        // Contiguous O(1) hint: 3 syscalls total when epochs are consecutive.
-        let diff = latest.epoch - epoch;
-        if let Ok(hint) = usize::try_from(diff)
-            && hint < count
-        {
-            let hinted = read_record_syscall(hint)?;
-            if hinted.epoch == epoch {
-                return Ok(Some(hinted.entry));
-            }
-        }
-
-        // Fallback binary search over `[1..count]` in descending epoch order.
-        let mut lo = 1usize;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let rec = read_record_syscall(mid)?;
-            match epoch.cmp(&rec.epoch) {
-                Ordering::Equal => return Ok(Some(rec.entry)),
-                Ordering::Greater => hi = mid,
-                Ordering::Less => lo = mid + 1,
-            }
-        }
-        Ok(None)
+        // `MAX_ENTRIES = 512`, so fallback binary search over `[1..count]` needs at most 10 probes.
+        lookup_epoch_syscall::<10>(Self::count()?, epoch)
     }
 }
 
@@ -278,6 +238,60 @@ impl Sysvar<StakeHistory> {
     pub fn get_entry(&self, epoch: u64) -> Result<Option<StakeHistoryEntry>> {
         Ok(self.view()?.get_entry(epoch))
     }
+}
+
+#[inline(always)]
+fn record_at_syscall(count: usize, index: usize) -> Result<Option<StakeHistoryRecord>> {
+    if index >= count {
+        return Ok(None);
+    }
+    Ok(Some(read_record_syscall(index)?))
+}
+
+fn lookup_epoch_syscall<const MAX_PROBES: usize>(
+    count: usize,
+    epoch: u64,
+) -> Result<Option<StakeHistoryEntry>> {
+    if count == 0 {
+        return Ok(None);
+    }
+
+    // Read the full latest record (index 0): 2 syscalls total on latest hit.
+    let latest = read_record_syscall(0)?;
+    if epoch > latest.epoch {
+        return Ok(None);
+    }
+    if epoch == latest.epoch {
+        return Ok(Some(latest.entry));
+    }
+
+    // Contiguous O(1) hint: 3 syscalls total when epochs are consecutive.
+    let diff = latest.epoch - epoch;
+    if let Ok(hint) = usize::try_from(diff)
+        && hint < count
+    {
+        let hinted = read_record_syscall(hint)?;
+        if hinted.epoch == epoch {
+            return Ok(Some(hinted.entry));
+        }
+    }
+
+    // Fallback binary search over `[1..count]` in descending epoch order.
+    let mut lo = 1usize;
+    let mut hi = count;
+    for _ in 0..MAX_PROBES {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let rec = read_record_syscall(mid)?;
+        match epoch.cmp(&rec.epoch) {
+            Ordering::Equal => return Ok(Some(rec.entry)),
+            Ordering::Greater => hi = mid,
+            Ordering::Less => lo = mid + 1,
+        }
+    }
+    Ok(None)
 }
 
 #[inline(always)]
@@ -428,36 +442,8 @@ mod proofs {
         let count: usize = kani::any();
         kani::assume(count <= 2);
         let idx: usize = kani::any();
-        if idx < count {
-            let _ = read_record_syscall(idx);
-        }
+        let _ = record_at_syscall(count, idx);
         let epoch: u64 = kani::any();
-        if count > 0
-            && let Ok(latest) = read_record_syscall(0)
-            && epoch < latest.epoch
-        {
-            let diff = latest.epoch - epoch;
-            if let Ok(hint) = usize::try_from(diff)
-                && hint < count
-            {
-                let _ = read_record_syscall(hint);
-            }
-            let mut lo = 1usize;
-            let mut hi = count;
-            for _ in 0..2 {
-                if lo >= hi {
-                    break;
-                }
-                let mid = lo + (hi - lo) / 2;
-                match read_record_syscall(mid) {
-                    Ok(rec) => match epoch.cmp(&rec.epoch) {
-                        Ordering::Equal => break,
-                        Ordering::Greater => hi = mid,
-                        Ordering::Less => lo = mid + 1,
-                    },
-                    Err(_) => break,
-                }
-            }
-        }
+        let _ = lookup_epoch_syscall::<2>(count, epoch);
     }
 }

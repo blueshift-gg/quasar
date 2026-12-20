@@ -254,7 +254,7 @@ fn instructions_sysvar_introspects_relative_instructions() {
     let mut t = Test::new(ID, "features");
     let payer = t.wallet(1_000_000_000);
 
-    // Encode a 3-instruction buffer (Agave sets current_index = 0 on single-instruction execution).
+    // Encode a 3-instruction buffer with current_index = 0 (the single executing instruction).
     let mut raw = Vec::new();
     raw.extend_from_slice(&3u16.to_le_bytes());
     raw.resize(2 + 6, 0);

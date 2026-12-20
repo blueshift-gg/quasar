@@ -76,11 +76,7 @@ impl SlotHashes {
     /// Reads the entry at `index` via `sol_get_sysvar`, or `Ok(None)` if
     /// `index >= count()`.
     pub fn entry_at(index: usize) -> Result<Option<SlotHash>> {
-        let count = Self::count()?;
-        if index >= count {
-            return Ok(None);
-        }
-        Ok(Some(read_entry_syscall(index)?))
+        entry_at_syscall(Self::count()?, index)
     }
 
     /// Binary-searches `SlotHashes` for `slot` via partial `sol_get_sysvar`
@@ -89,19 +85,8 @@ impl SlotHashes {
     /// Each probe reads the full 40-byte entry so a match avoids an extra
     /// syscall (~100 CU saved on hits at zero extra byte cost per probe).
     pub fn get_hash(slot: u64) -> Result<Option<[u8; 32]>> {
-        let mut lo = 0usize;
-        let mut hi = Self::count()?;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let entry = read_entry_syscall(mid)?;
-            // Entries are sorted in descending slot order.
-            match slot.cmp(&entry.slot) {
-                Ordering::Equal => return Ok(Some(entry.hash)),
-                Ordering::Greater => hi = mid,
-                Ordering::Less => lo = mid + 1,
-            }
-        }
-        Ok(None)
+        // `MAX_ENTRIES = 512`, so binary search needs at most 10 probes (`2^10 = 1024`).
+        search_slot_syscall::<10>(Self::count()?, slot)
     }
 }
 
@@ -232,6 +217,36 @@ impl Sysvar<SlotHashes> {
 }
 
 #[inline(always)]
+fn entry_at_syscall(count: usize, index: usize) -> Result<Option<SlotHash>> {
+    if index >= count {
+        return Ok(None);
+    }
+    Ok(Some(read_entry_syscall(index)?))
+}
+
+fn search_slot_syscall<const MAX_PROBES: usize>(
+    count: usize,
+    slot: u64,
+) -> Result<Option<[u8; 32]>> {
+    let mut lo = 0usize;
+    let mut hi = count;
+    for _ in 0..MAX_PROBES {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let entry = read_entry_syscall(mid)?;
+        // Entries are sorted in descending slot order.
+        match slot.cmp(&entry.slot) {
+            Ordering::Equal => return Ok(Some(entry.hash)),
+            Ordering::Greater => hi = mid,
+            Ordering::Less => lo = mid + 1,
+        }
+    }
+    Ok(None)
+}
+
+#[inline(always)]
 fn read_entry_syscall(index: usize) -> Result<SlotHash> {
     let offset = (HEADER_SIZE + index * ENTRY_SIZE) as u64;
     let mut buf = [0u8; ENTRY_SIZE];
@@ -351,25 +366,8 @@ mod proofs {
         let count: usize = kani::any();
         kani::assume(count <= 2);
         let idx: usize = kani::any();
-        if idx < count {
-            let _ = read_entry_syscall(idx);
-        }
+        let _ = entry_at_syscall(count, idx);
         let slot: u64 = kani::any();
-        let mut lo = 0usize;
-        let mut hi = count;
-        for _ in 0..2 {
-            if lo >= hi {
-                break;
-            }
-            let mid = lo + (hi - lo) / 2;
-            match read_entry_syscall(mid) {
-                Ok(entry) => match slot.cmp(&entry.slot) {
-                    Ordering::Equal => break,
-                    Ordering::Greater => hi = mid,
-                    Ordering::Less => lo = mid + 1,
-                },
-                Err(_) => break,
-            }
-        }
+        let _ = search_slot_syscall::<2>(count, slot);
     }
 }
