@@ -221,7 +221,7 @@ quasar-lang = {quasar_lang_dep}
     );
 
     if matches!(toolchain, Toolchain::Solana) {
-        out.push_str("solana-instruction = { version = \"=3.5.0\" }\n");
+        out.push_str("solana-instruction = { version = \"=4.0.0\" }\n");
     }
 
     match test_language {
@@ -230,10 +230,10 @@ quasar-lang = {quasar_lang_dep}
             out.push_str(
                 r#"
 [dev-dependencies]
-mollusk-svm = "0.16.2"
-solana-account = { version = "4.5.0" }
-solana-address = { version = "=2.7.0", features = ["decode"] }
-solana-instruction = { version = "=3.5.0", features = ["bincode"] }
+mollusk-svm = "=0.17.1-agave-4.5.0-rc.1"
+solana-account = { version = "5.2.0" }
+solana-address = { version = "=2.9.0", features = ["decode"] }
+solana-instruction = { version = "=4.0.0", features = ["bincode"] }
 "#,
             );
         }

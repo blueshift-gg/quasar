@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy, rust-src
       - name: Cache Cargo dependencies
@@ -99,11 +99,11 @@ jobs:
           path: |
             ~/.local/share/solana/
             ~/.cache/solana/
-          key: ${{ runner.os }}-${{ runner.arch }}-solana-4.3.2-sbf-1.57
+          key: ${{ runner.os }}-${{ runner.arch }}-solana-4.5.0-rc.1-sbf-1.57
       - name: Install the Solana toolchain
         if: steps.solana.outputs.cache-hit != 'true'
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.2/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.5.0-rc.1/install)"
       # cargo-build-sbf asks GitHub for the latest release unless the requested
       # platform-tools are already installed, and panics if that lookup fails.
       - name: Install SBF platform-tools v1.57
@@ -122,7 +122,7 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-expand
             ~/.cargo/bin/cargo-hack
-          key: ${{ runner.os }}-${{ runner.arch }}-tools-rust-1.97.1-expand-1.0.121-hack-0.6.45
+          key: ${{ runner.os }}-${{ runner.arch }}-tools-rust-1.99.1-expand-1.0.121-hack-0.6.45
       - name: Install Kani
         run: cargo install --locked kani-verifier@0.67.0 && cargo kani setup
       - name: Install cargo-expand

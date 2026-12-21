@@ -766,7 +766,7 @@ fn enforced(
         }
         if let Some((library, keys)) = &constraints.library {
             for (key, _, of) in keys {
-                if let Some(of) = of.as_ref().and_then(&index) {
+                if let Some(of) = of.as_ref().and_then(index) {
                     let key = key.to_string();
                     checks.push(quote! {
                         #enforced(
