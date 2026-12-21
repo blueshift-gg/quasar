@@ -120,11 +120,15 @@ jobs:
         id: tools
         with:
           path: |
+            ~/.cargo/bin/cargo-build-sbf
             ~/.cargo/bin/cargo-expand
             ~/.cargo/bin/cargo-hack
-          key: ${{ runner.os }}-${{ runner.arch }}-tools-rust-1.99.1-expand-1.0.121-hack-0.6.45
+          key: ${{ runner.os }}-${{ runner.arch }}-tools-rust-1.99.1-build-sbf-4.5.0-expand-1.0.121-hack-0.6.45
       - name: Install Kani
         run: cargo install --locked kani-verifier@0.67.0 && cargo kani setup
+      - name: Install cargo-build-sbf
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-build-sbf@4.5.0
       - name: Install cargo-expand
         if: steps.tools.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-expand@1.0.121
