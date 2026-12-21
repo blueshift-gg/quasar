@@ -16,6 +16,8 @@ pub mod init;
 pub mod keys;
 pub mod lint;
 pub mod new;
+pub mod pmp;
+pub mod rpc;
 pub mod style;
 pub mod test;
 pub mod toolchain;
@@ -50,7 +52,7 @@ pub enum Command {
     Clean(CleanCommand),
     /// Manage global settings
     Config(ConfigCommand),
-    /// Generate the IDL for a program crate
+    /// Generate and manage program IDLs (local build and on-chain PMP)
     Idl(IdlCommand),
     /// Generate client code from the program IDL
     Client(ClientCommand),
@@ -191,6 +193,14 @@ pub struct DeployCommand {
     /// Skip the build step
     #[arg(long, action = ArgAction::SetTrue)]
     pub skip_build: bool,
+
+    /// Skip uploading the program IDL to the Program Metadata Program
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_idl: bool,
+
+    /// Priority fee in micro-lamports per compute unit for IDL upload
+    #[arg(long, value_name = "MICRO_LAMPORTS")]
+    pub priority_fee: Option<u64>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -229,11 +239,188 @@ pub enum ConfigAction {
     Reset,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdlCompression {
+    /// Zlib compression (PMP default)
+    #[default]
+    Zlib,
+    /// Store uncompressed UTF-8 JSON
+    None,
+}
+
+impl From<IdlCompression> for pmp::Compression {
+    fn from(value: IdlCompression) -> Self {
+        match value {
+            IdlCompression::Zlib => Self::Zlib,
+            IdlCompression::None => Self::None,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct IdlCommand {
-    /// Path to the program crate directory
+    #[command(subcommand)]
+    pub action: Option<IdlAction>,
+
+    /// Path to the program crate directory (shorthand for `quasar idl build <PATH>`)
     #[arg(value_name = "PATH")]
-    pub crate_path: PathBuf,
+    pub crate_path: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IdlAction {
+    /// Generate the IDL JSON and Rust client for a program crate
+    Build(IdlBuildArgs),
+    /// Initialize an on-chain IDL account via the Program Metadata Program (PMP)
+    Init(IdlUploadArgs),
+    /// Upgrade an existing on-chain IDL account via the Program Metadata Program (PMP)
+    Upgrade(IdlUploadArgs),
+    /// Fetch an on-chain IDL from the Program Metadata Program (PMP)
+    Fetch(IdlFetchArgs),
+    /// Close an on-chain IDL metadata account (or stranded PMP buffer) and reclaim rent lamports
+    Close(IdlCloseArgs),
+    /// Update or clear the authority on a canonical on-chain IDL metadata account
+    SetAuthority(IdlSetAuthorityArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct IdlBuildArgs {
+    /// Path to the program crate directory (auto-detected from Quasar.toml if omitted)
+    #[arg(value_name = "PATH")]
+    pub crate_path: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct IdlUploadArgs {
+    /// Program ID (defaults to IDL address or project keypair)
+    #[arg(value_name = "PROGRAM_ID")]
+    pub program_id: Option<String>,
+
+    /// Path to the IDL JSON file (defaults to target/idl/<name>.json)
+    #[arg(short, long, value_name = "FILE")]
+    pub filepath: Option<PathBuf>,
+
+    /// Target a non-canonical (third-party) metadata account
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub non_canonical: bool,
+
+    /// Compression algorithm for on-chain payload
+    #[arg(long, value_enum, default_value_t = IdlCompression::Zlib)]
+    pub compression: IdlCompression,
+
+    /// Authority keypair (default: Solana CLI configured keypair)
+    #[arg(long, short, value_name = "KEYPAIR")]
+    pub keypair: Option<PathBuf>,
+
+    /// Fee and rent payer keypair (defaults to --keypair)
+    #[arg(long, value_name = "KEYPAIR")]
+    pub payer: Option<PathBuf>,
+
+    /// Priority fee in micro-lamports per compute unit
+    #[arg(long, value_name = "MICRO_LAMPORTS")]
+    pub priority_fee: Option<u64>,
+
+    /// Cluster URL or moniker (m/mainnet-beta, d/devnet, t/testnet, l/localhost)
+    #[arg(long, short, value_name = "URL")]
+    pub url: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct IdlFetchArgs {
+    /// Program ID to fetch the IDL for (defaults to project keypair)
+    #[arg(value_name = "PROGRAM_ID")]
+    pub program_id: Option<String>,
+
+    /// Output file path (prints JSON to stdout if omitted)
+    #[arg(short, long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+
+    /// Fetch a non-canonical (third-party) metadata account
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub non_canonical: bool,
+
+    /// Authority pubkey for a non-canonical metadata account (implies --non-canonical)
+    #[arg(long, value_name = "PUBKEY")]
+    pub authority: Option<String>,
+
+    /// Keypair used to infer authority when --non-canonical is set without --authority
+    #[arg(long, short, value_name = "KEYPAIR")]
+    pub keypair: Option<PathBuf>,
+
+    /// Cluster URL or moniker (m/mainnet-beta, d/devnet, t/testnet, l/localhost)
+    #[arg(long, short, value_name = "URL")]
+    pub url: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct IdlCloseArgs {
+    /// Program ID whose IDL metadata account should be closed (defaults to project keypair)
+    #[arg(value_name = "PROGRAM_ID", conflicts_with = "buffer")]
+    pub program_id: Option<String>,
+
+    /// Close a PMP buffer account directly by address (for recovering rent from interrupted uploads)
+    #[arg(long, value_name = "PUBKEY")]
+    pub buffer: Option<String>,
+
+    /// Close a non-canonical (third-party) metadata account
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "buffer")]
+    pub non_canonical: bool,
+
+    /// Destination address for reclaimed rent lamports (defaults to payer)
+    #[arg(long, value_name = "PUBKEY")]
+    pub destination: Option<String>,
+
+    /// Authority keypair (default: Solana CLI configured keypair)
+    #[arg(long, short, value_name = "KEYPAIR")]
+    pub keypair: Option<PathBuf>,
+
+    /// Fee payer keypair (defaults to --keypair)
+    #[arg(long, value_name = "KEYPAIR")]
+    pub payer: Option<PathBuf>,
+
+    /// Priority fee in micro-lamports per compute unit
+    #[arg(long, value_name = "MICRO_LAMPORTS")]
+    pub priority_fee: Option<u64>,
+
+    /// Cluster URL or moniker (m/mainnet-beta, d/devnet, t/testnet, l/localhost)
+    #[arg(long, short, value_name = "URL")]
+    pub url: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct IdlSetAuthorityArgs {
+    /// Program ID whose IDL metadata authority should be updated (defaults to project keypair)
+    #[arg(value_name = "PROGRAM_ID")]
+    pub program_id: Option<String>,
+
+    /// New authority public key
+    #[arg(long, value_name = "PUBKEY", conflicts_with = "clear")]
+    pub new_authority: Option<String>,
+
+    /// Clear explicit metadata authority (program upgrade authority retains control if present)
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub clear: bool,
+
+    /// Allow clearing explicit authority even if the program has no upgrade authority (locks metadata permanently)
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub force: bool,
+
+    /// Current authority keypair (default: Solana CLI configured keypair)
+    #[arg(long, short, value_name = "KEYPAIR")]
+    pub keypair: Option<PathBuf>,
+
+    /// Fee payer keypair (defaults to --keypair)
+    #[arg(long, value_name = "KEYPAIR")]
+    pub payer: Option<PathBuf>,
+
+    /// Priority fee in micro-lamports per compute unit
+    #[arg(long, value_name = "MICRO_LAMPORTS")]
+    pub priority_fee: Option<u64>,
+
+    /// Cluster URL or moniker (m/mainnet-beta, d/devnet, t/testnet, l/localhost)
+    #[arg(long, short, value_name = "URL")]
+    pub url: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -364,6 +551,8 @@ pub fn run(cli: Cli) -> CliResult {
             cmd.keypair,
             cmd.url,
             cmd.skip_build,
+            cmd.no_idl,
+            cmd.priority_fee,
         ),
         Command::Clean(cmd) => clean::run(cmd.all),
         Command::Config(cmd) => cfg::run(cmd.action),
@@ -428,10 +617,10 @@ pub fn print_help() {
         "test    [--debug] [--show-output] [-f] [-w] [--features] [--verbose]",
         "Run the test suite",
     );
-    print_cmd("deploy  [-u url] [-k keypair] [--skip-build]", "Deploy to a cluster");
+    print_cmd("deploy  [-u url] [-k keypair] [--skip-build] [--no-idl]", "Deploy to a cluster");
     print_cmd("clean   [-a]", "Remove build artifacts");
     print_cmd("config  [get|set|list|reset]", "Manage global settings");
-    print_cmd("idl     <path>", "Generate the program IDL");
+    print_cmd("idl     [build|init|upgrade|fetch|close|set-authority]", "Generate and manage IDLs");
     print_cmd("client  <idl> [--lang ts,py,go]", "Generate client code from IDL");
     print_cmd("profile [elf] [--expand] [--diff] [-w]", "Measure compute-unit usage");
     print_cmd("keys    [list|sync|new]", "Manage program keypair");

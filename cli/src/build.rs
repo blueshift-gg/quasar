@@ -5,7 +5,7 @@ mod lockfile;
 #[path = "build_watch.rs"]
 mod watch;
 
-pub(crate) use watch::watch_loop;
+pub(crate) use watch::{poll_delay, watch_loop};
 /// Match the compiler used by the workspace benchmark and verification gate.
 const PLATFORM_TOOLS_VERSION: &str = "v1.57";
 use {

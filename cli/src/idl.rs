@@ -1,14 +1,24 @@
 use {
     crate::{
-        IdlCommand,
-        config::resolve_client_path,
+        IdlAction, IdlCloseArgs, IdlCommand, IdlFetchArgs, IdlSetAuthorityArgs, IdlUploadArgs,
+        config::{QuasarConfig, resolve_client_path},
         error::{CliError, CliResult},
+        pmp::{
+            self, AccountDiscriminator, Compression, DataSource, Encoding, Format, HEADER_LEN,
+            IDL_SEED_BYTES, INLINE_DATA_LIMIT, Keypair, MAX_ACCOUNT_DATA_LEN, MAX_REALLOC_INCREASE,
+            MetadataHeader, PMP_PROGRAM_ID, WRITE_CHUNK_SIZE,
+        },
+        rpc::{AccountInfo, RpcClient, resolve_keypair_path, resolve_rpc_url},
+        style, utils,
     },
     quasar_idl::{
         codegen::{self, model::ProgramModel},
         types::Idl,
     },
+    solana_address::Address,
+    solana_instruction::Instruction,
     std::{
+        fs,
         path::{Path, PathBuf},
         process::Command,
     },
@@ -16,6 +26,12 @@ use {
 
 const IDL_JSON_BEGIN: &str = "__QUASAR_IDL_JSON_BEGIN__";
 const IDL_JSON_END: &str = "__QUASAR_IDL_JSON_END__";
+const EXTENDS_PER_TX: usize = 8;
+
+/// Standard CU ceiling for single-instruction PMP transactions when `--priority-fee` is set.
+const CU_LIMIT_STANDARD: u32 = 50_000;
+/// Elevated CU ceiling for multi-instruction / large-copy PMP transactions.
+const CU_LIMIT_LARGE: u32 = 150_000;
 
 fn extract_idl_json(stdout: &str) -> Result<&str, CliError> {
     let (_, after_begin) = stdout.split_once(IDL_JSON_BEGIN).ok_or_else(|| {
@@ -41,7 +57,7 @@ pub(crate) fn build(crate_path: &Path) -> Result<Idl, CliError> {
 fn build_with_features(crate_path: &Path, features: Option<&str>) -> Result<Idl, CliError> {
     // Read the crate name from Cargo.toml
     let cargo_toml_path = crate_path.join("Cargo.toml");
-    let cargo_toml_content = std::fs::read_to_string(&cargo_toml_path)
+    let cargo_toml_content = fs::read_to_string(&cargo_toml_path)
         .map_err(|e| CliError::io_path("read", &cargo_toml_path, e))?;
     let cargo_toml: toml::Value = cargo_toml_content.parse().map_err(|e| {
         CliError::message(format!("failed to parse {}: {e}", cargo_toml_path.display()))
@@ -96,42 +112,70 @@ fn generate_idl(
 
     // Write IDL JSON
     let idl_dir = PathBuf::from("target").join("idl");
-    std::fs::create_dir_all(&idl_dir)?;
+    fs::create_dir_all(&idl_dir)?;
     let idl_path = idl_dir.join(format!("{}.json", idl.name));
     let json =
         serde_json::to_string_pretty(&idl).map_err(|e| CliError::json_serialize("IDL JSON", e))?;
-    std::fs::write(&idl_path, &json)?;
+    fs::write(&idl_path, &json)?;
 
     // Write Rust client
     let client_dir = clients_path.join("rust").join(&model.identity.rust_client_crate);
-    std::fs::create_dir_all(&client_dir)?;
-    std::fs::write(client_dir.join("Cargo.toml"), &client_cargo_toml)?;
+    fs::create_dir_all(&client_dir)?;
+    fs::write(client_dir.join("Cargo.toml"), &client_cargo_toml)?;
 
     let src_dir = client_dir.join("src");
     if src_dir.exists() {
-        std::fs::remove_dir_all(&src_dir)?;
+        fs::remove_dir_all(&src_dir)?;
     }
     for (path, content) in &client_code {
         let file_path = src_dir.join(path);
         if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
-        std::fs::write(&file_path, content)?;
+        fs::write(&file_path, content)?;
     }
 
     Ok(idl)
 }
 
-/// Called by `quasar idl <path>`; generates IDL JSON and the Rust client only.
+/// Called by `quasar idl ...`; dispatches local generation and on-chain PMP subcommands.
 pub fn run(command: IdlCommand) -> CliResult {
+    match (command.action, command.crate_path) {
+        (Some(IdlAction::Build(args)), _) => run_build(args.crate_path),
+        (Some(IdlAction::Init(args)), _) => run_init(args),
+        (Some(IdlAction::Upgrade(args)), _) => run_upgrade(args),
+        (Some(IdlAction::Fetch(args)), _) => run_fetch(args),
+        (Some(IdlAction::Close(args)), _) => run_close(args),
+        (Some(IdlAction::SetAuthority(args)), _) => run_set_authority(args),
+        (None, Some(crate_path)) => run_build(Some(crate_path)),
+        (None, None) => {
+            if Path::new("Quasar.toml").exists() {
+                run_build(None)
+            } else {
+                Err(CliError::message(
+                    "specify a crate path or subcommand: `quasar idl <path>` or `quasar idl \
+                     <build|init|upgrade|fetch|close|set-authority>`",
+                ))
+            }
+        }
+    }
+}
+
+fn run_build(crate_path: Option<PathBuf>) -> CliResult {
     let clients_path = resolve_client_path()?;
-    let crate_path = &command.crate_path;
+    let crate_path = match crate_path {
+        Some(path) => path,
+        None => {
+            let config = QuasarConfig::load()?;
+            utils::find_program_crate(&config)
+        }
+    };
     if !crate_path.exists() {
         return Err(CliError::message(format!("path does not exist: {}", crate_path.display())));
     }
 
-    generate_idl(crate_path, &clients_path, None)?;
-    println!("  {}", crate::style::success("IDL generated"));
+    generate_idl(&crate_path, &clients_path, None)?;
+    println!("  {}", style::success("IDL generated"));
     Ok(())
 }
 
@@ -154,6 +198,1129 @@ pub(crate) fn generate_with_features(
     let idl = generate_idl(crate_path, clients_path, features)?;
     crate::client::generate_clients(&idl, languages, clients_path)?;
     Ok(idl)
+}
+
+// ---------------------------------------------------------------------------
+// On-chain Program Metadata Program (PMP) IDL management
+// ---------------------------------------------------------------------------
+
+/// Locate the compiled IDL JSON file for a Quasar project, if present.
+pub(crate) fn find_project_idl(config: &QuasarConfig) -> Option<PathBuf> {
+    let module = config.module_name();
+    let name = &config.project.name;
+    let ws_target = utils::workspace_target_dir();
+
+    for base in [PathBuf::from("target"), ws_target] {
+        for filename in [format!("{module}.json"), format!("{name}.json")] {
+            let candidate = base.join("idl").join(&filename);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_idl_filepath(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(path) = explicit {
+        if !path.exists() {
+            return Err(CliError::message(format!("IDL file not found: {}", path.display())));
+        }
+        return Ok(path.to_path_buf());
+    }
+
+    if Path::new("Quasar.toml").exists()
+        && let Ok(config) = QuasarConfig::load()
+        && let Some(path) = find_project_idl(&config)
+    {
+        return Ok(path);
+    }
+
+    let idl_dir = PathBuf::from("target").join("idl");
+    if idl_dir.is_dir() {
+        let mut jsons: Vec<PathBuf> = fs::read_dir(&idl_dir)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        jsons.sort();
+        if jsons.len() == 1 {
+            return Ok(jsons.remove(0));
+        }
+    }
+
+    Err(CliError::message("IDL file not found; pass --filepath <FILE> or run `quasar build` first"))
+}
+
+fn read_and_validate_idl_json(path: &Path) -> Result<(Vec<u8>, serde_json::Value), CliError> {
+    let raw = fs::read_to_string(path).map_err(|e| CliError::io_path("read", path, e))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::json_parse(format!("IDL file {}", path.display()), e))?;
+    if !parsed.is_object() {
+        return Err(CliError::message(format!(
+            "invalid IDL file {}: expected a JSON object at the top level",
+            path.display()
+        )));
+    }
+    // Compact JSON reduces on-chain storage & transaction count before compression.
+    let compact =
+        serde_json::to_vec(&parsed).map_err(|e| CliError::json_serialize("compact IDL JSON", e))?;
+    Ok((compact, parsed))
+}
+
+fn extract_address_from_idl(idl_json: &serde_json::Value) -> Option<Address> {
+    let addr_str = idl_json
+        .get("address")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            idl_json
+                .get("metadata")
+                .and_then(|m| m.get("address"))
+                .and_then(serde_json::Value::as_str)
+        })?
+        .trim();
+    if addr_str.is_empty() {
+        return None;
+    }
+    pmp::parse_address(addr_str).ok()
+}
+
+fn warn_if_idl_address_mismatch(target_program_id: &Address, idl_json: &serde_json::Value) {
+    if let Some(embedded) = extract_address_from_idl(idl_json)
+        && &embedded != target_program_id
+    {
+        eprintln!(
+            "  {}",
+            style::warn(&format!(
+                "IDL embedded address ({embedded}) differs from target program ID \
+                 ({target_program_id})"
+            ))
+        );
+    }
+}
+
+fn detect_project_program_id() -> Option<Address> {
+    if !Path::new("Quasar.toml").exists() {
+        return None;
+    }
+    let config = QuasarConfig::load().ok()?;
+    let name = &config.project.name;
+    let module = config.module_name();
+
+    if let Some(kp_path) = utils::find_in_deploy(&format!("{name}-keypair.json"))
+        .or_else(|| utils::find_in_deploy(&format!("{module}-keypair.json")))
+        && let Ok(id_str) = crate::keys::read_program_id(&kp_path)
+        && let Ok(addr) = pmp::parse_address(&id_str)
+    {
+        return Some(addr);
+    }
+
+    let lib_rs = utils::find_program_crate(&config).join("src/lib.rs");
+    crate::keys::read_declared_program_id(&lib_rs).and_then(|id| pmp::parse_address(&id).ok())
+}
+
+fn resolve_program_id(
+    explicit: Option<&str>,
+    idl_json: Option<&serde_json::Value>,
+) -> Result<Address, CliError> {
+    if let Some(id) = explicit {
+        return pmp::parse_address(id);
+    }
+    if let Some(json) = idl_json
+        && let Some(addr) = extract_address_from_idl(json)
+    {
+        return Ok(addr);
+    }
+    if let Some(addr) = detect_project_program_id() {
+        return Ok(addr);
+    }
+    Err(CliError::message(
+        "program ID not specified and could not be detected from the IDL or project keypair; pass \
+         <PROGRAM_ID> explicitly",
+    ))
+}
+
+fn load_authority_and_payer(
+    keypair: Option<&Path>,
+    payer: Option<&Path>,
+) -> Result<(Keypair, Keypair), CliError> {
+    let authority_path = resolve_keypair_path(keypair)?;
+    let authority = Keypair::from_file(&authority_path)?;
+    let payer_path = match payer {
+        Some(p) => resolve_keypair_path(Some(p))?,
+        None => authority_path,
+    };
+    let payer_kp = Keypair::from_file(&payer_path)?;
+    Ok((authority, payer_kp))
+}
+
+fn is_pmp_deployed(rpc: &RpcClient) -> Result<bool, CliError> {
+    Ok(rpc.get_account_info(&PMP_PROGRAM_ID)?.is_some_and(|acct| acct.executable))
+}
+
+fn ensure_pmp_deployed(rpc: &RpcClient) -> Result<(), CliError> {
+    if !is_pmp_deployed(rpc)? {
+        return Err(CliError::message(format!(
+            "Program Metadata Program ({PMP_PROGRAM_ID}) is not deployed on {}",
+            rpc.url()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve the optional `ProgramData` account for canonical PMP operations.
+///
+/// For non-canonical operations this intentionally returns `None`, causing PMP's
+/// `is_program_authority` check to treat the metadata account as non-canonical even
+/// when the signer also happens to be the program upgrade authority.
+///
+/// When `allow_missing_program` is true (e.g., an explicit metadata authority managing
+/// or closing metadata after the target program itself was closed), a missing or
+/// non-executable program returns `Ok(None)` so PMP's explicit-authority check can succeed.
+fn resolve_program_data(
+    rpc: &RpcClient,
+    program_id: &Address,
+    non_canonical: bool,
+    allow_missing_program: bool,
+) -> Result<Option<Address>, CliError> {
+    let Some(program_account) = rpc.get_account_info(program_id)? else {
+        if allow_missing_program {
+            return Ok(None);
+        }
+        return Err(CliError::message(format!(
+            "program account {program_id} not found on {}",
+            rpc.url()
+        )));
+    };
+    if !program_account.executable {
+        if allow_missing_program {
+            return Ok(None);
+        }
+        return Err(CliError::message(format!(
+            "account {program_id} on {} is not an executable program",
+            rpc.url()
+        )));
+    }
+
+    if non_canonical {
+        return Ok(None);
+    }
+
+    Ok(pmp::parse_program_data_address(&program_account.owner, &program_account.data))
+}
+
+/// Read the effective upgrade authority from a Loader v3 `ProgramData` account if available.
+fn fetch_upgrade_authority(
+    rpc: &RpcClient,
+    program_data: Option<&Address>,
+) -> Result<Option<Address>, CliError> {
+    let Some(pd_addr) = program_data else {
+        return Ok(None);
+    };
+    let Some(pd_acct) = rpc.get_account_info(pd_addr)? else {
+        return Err(CliError::message(format!(
+            "ProgramData account {pd_addr} not found on {}",
+            rpc.url()
+        )));
+    };
+    pmp::parse_program_upgrade_authority(&pd_acct.data)
+}
+
+fn validate_canonical_init_authority(
+    rpc: &RpcClient,
+    program_id: &Address,
+    program_data: Option<&Address>,
+    authority: &Address,
+) -> Result<(), CliError> {
+    if let Some(pd_addr) = program_data {
+        match fetch_upgrade_authority(rpc, Some(pd_addr))? {
+            Some(upgrade_auth) if &upgrade_auth == authority => Ok(()),
+            Some(upgrade_auth) => Err(CliError::message(format!(
+                "signer {authority} is not the upgrade authority ({upgrade_auth}) for program \
+                 {program_id}\n\n  Pass the program's upgrade authority with --keypair, or use \
+                 --non-canonical to publish third-party metadata."
+            ))),
+            None => Err(CliError::message(format!(
+                "program {program_id} has no upgrade authority (it is immutable/frozen) and \
+                 cannot initialize a canonical metadata account\n\n  Use --non-canonical to \
+                 publish third-party metadata."
+            ))),
+        }
+    } else if program_id != authority {
+        Err(CliError::message(format!(
+            "program {program_id} is not an upgradeable BPF Loader v3 program; canonical \
+             metadata initialization requires the program keypair as signer\n\n  Use \
+             --non-canonical to publish third-party metadata."
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn with_priority_fee(
+    priority_fee: Option<u64>,
+    cu_limit: u32,
+    instructions: Vec<Instruction>,
+) -> Vec<Instruction> {
+    match priority_fee {
+        Some(fee) if fee > 0 => {
+            let mut out = Vec::with_capacity(instructions.len() + 2);
+            out.push(pmp::ix_set_compute_unit_limit(cu_limit));
+            out.push(pmp::ix_set_compute_unit_price(fee));
+            out.extend(instructions);
+            out
+        }
+        _ => instructions,
+    }
+}
+
+fn send_tx(
+    rpc: &RpcClient,
+    instructions: Vec<Instruction>,
+    payer: &Keypair,
+    signers: &[&Keypair],
+    priority_fee: Option<u64>,
+    cu_limit: u32,
+) -> Result<String, CliError> {
+    let bh = rpc.get_latest_blockhash()?;
+    let ixs = with_priority_fee(priority_fee, cu_limit, instructions);
+    let tx = pmp::build_and_sign_transaction(&ixs, &payer.address(), signers, &bh.blockhash)?;
+    rpc.send_and_confirm_transaction(&tx, bh.last_valid_block_height)
+}
+
+fn ensure_payload_fits_account_limit(payload_len: usize) -> Result<usize, CliError> {
+    let total_size = HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| CliError::message("IDL payload size overflow"))?;
+    if total_size > MAX_ACCOUNT_DATA_LEN {
+        return Err(CliError::message(format!(
+            "IDL metadata size ({total_size} bytes including {HEADER_LEN}-byte header) exceeds \
+             Solana's {MAX_ACCOUNT_DATA_LEN}-byte account limit"
+        )));
+    }
+    Ok(total_size)
+}
+
+/// Core PMP `Initialize` flow (supports both single-tx inline and multi-tx PDA buffer upload).
+#[allow(clippy::too_many_arguments)]
+fn initialize_metadata_account(
+    rpc: &RpcClient,
+    program_id: &Address,
+    program_data: Option<&Address>,
+    metadata_pda: &Address,
+    payload: &[u8],
+    compression: Compression,
+    authority: &Keypair,
+    payer: &Keypair,
+    priority_fee: Option<u64>,
+    existing: Option<&AccountInfo>,
+) -> Result<String, CliError> {
+    let total_size = ensure_payload_fits_account_limit(payload.len())?;
+    let signers = [payer, authority];
+
+    // Inspect any existing account at the PDA before initializing.
+    let mut current_lamports = 0u64;
+    if let Some(acct) = existing {
+        current_lamports = acct.lamports;
+        if acct.owner == PMP_PROGRAM_ID && !acct.data.is_empty() {
+            match AccountDiscriminator::try_from(acct.data[0])? {
+                AccountDiscriminator::Metadata => {
+                    return Err(CliError::message(format!(
+                        "IDL metadata account already exists at {metadata_pda}\n\n  Use `quasar \
+                         idl upgrade` to update it."
+                    )));
+                }
+                AccountDiscriminator::Buffer => {
+                    eprintln!(
+                        "  {}",
+                        style::warn(&format!(
+                            "Closing stale PDA buffer at {metadata_pda} before re-initializing"
+                        ))
+                    );
+                    let close_ix = pmp::ix_close(
+                        metadata_pda,
+                        &authority.address(),
+                        Some(program_id),
+                        program_data,
+                        &payer.address(),
+                    );
+                    send_tx(rpc, vec![close_ix], payer, &signers, priority_fee, CU_LIMIT_STANDARD)?;
+                    current_lamports = 0;
+                }
+                AccountDiscriminator::Empty => {
+                    return Err(CliError::message(format!(
+                        "unexpected empty PMP account at {metadata_pda}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let rent = rpc.get_minimum_balance_for_rent_exemption(total_size)?;
+    let needed = rent.saturating_sub(current_lamports);
+
+    if payload.len() <= INLINE_DATA_LIMIT {
+        let mut ixs = Vec::new();
+        if needed > 0 {
+            ixs.push(pmp::ix_system_transfer(&payer.address(), metadata_pda, needed));
+        }
+        ixs.push(pmp::ix_initialize(
+            metadata_pda,
+            &authority.address(),
+            program_id,
+            program_data,
+            true,
+            &IDL_SEED_BYTES,
+            Encoding::Utf8,
+            compression,
+            Format::Json,
+            DataSource::Direct,
+            payload,
+        ));
+        return send_tx(rpc, ixs, payer, &signers, priority_fee, CU_LIMIT_STANDARD);
+    }
+
+    // Large payload path: allocate the PDA itself as a buffer, write chunks, then finalize in-place.
+    let mut alloc_ixs = Vec::new();
+    if needed > 0 {
+        alloc_ixs.push(pmp::ix_system_transfer(&payer.address(), metadata_pda, needed));
+    }
+    alloc_ixs.push(pmp::ix_allocate(
+        metadata_pda,
+        false,
+        &authority.address(),
+        Some(program_id),
+        program_data,
+        Some(&IDL_SEED_BYTES),
+    ));
+    send_tx(rpc, alloc_ixs, payer, &signers, priority_fee, CU_LIMIT_STANDARD)?;
+
+    for (idx, chunk) in payload.chunks(WRITE_CHUNK_SIZE).enumerate() {
+        let offset = (idx * WRITE_CHUNK_SIZE) as u32;
+        let write_ix = pmp::ix_write(metadata_pda, &authority.address(), None, offset, chunk);
+        send_tx(rpc, vec![write_ix], payer, &signers, priority_fee, CU_LIMIT_STANDARD)?;
+    }
+
+    let init_ix = pmp::ix_initialize(
+        metadata_pda,
+        &authority.address(),
+        program_id,
+        program_data,
+        false,
+        &IDL_SEED_BYTES,
+        Encoding::Utf8,
+        compression,
+        Format::Json,
+        DataSource::Direct,
+        &[],
+    );
+    send_tx(rpc, vec![init_ix], payer, &signers, priority_fee, CU_LIMIT_STANDARD)
+}
+
+/// Core PMP `SetData` upgrade flow (inline or ephemeral keypair buffer + `Extend` + atomic `SetData` + `Trim` + `Close`).
+#[allow(clippy::too_many_arguments)]
+fn upgrade_metadata_account(
+    rpc: &RpcClient,
+    program_id: &Address,
+    program_data: Option<&Address>,
+    metadata_pda: &Address,
+    payload: &[u8],
+    compression: Compression,
+    authority: &Keypair,
+    payer: &Keypair,
+    priority_fee: Option<u64>,
+    existing: &AccountInfo,
+) -> Result<String, CliError> {
+    if existing.owner != PMP_PROGRAM_ID {
+        return Err(CliError::message(format!(
+            "account {metadata_pda} is not owned by the Program Metadata Program"
+        )));
+    }
+    let (header, _) = MetadataHeader::parse(&existing.data)?;
+    if !header.mutable {
+        return Err(CliError::message(format!(
+            "IDL metadata account {metadata_pda} is immutable and cannot be upgraded"
+        )));
+    }
+
+    let target_size = ensure_payload_fits_account_limit(payload.len())?;
+    let signers = [payer, authority];
+    let current_size = existing.data.len();
+    let target_rent = rpc.get_minimum_balance_for_rent_exemption(target_size)?;
+    let needed = target_rent.saturating_sub(existing.lamports);
+    let has_excess_rent = existing.lamports > target_rent;
+
+    // Inline path when payload fits in a single transaction and doesn't exceed single-ix realloc.
+    if payload.len() <= INLINE_DATA_LIMIT
+        && target_size <= current_size.saturating_add(MAX_REALLOC_INCREASE)
+    {
+        let mut ixs = Vec::new();
+        if needed > 0 {
+            ixs.push(pmp::ix_system_transfer(&payer.address(), metadata_pda, needed));
+        }
+        ixs.push(pmp::ix_set_data(
+            metadata_pda,
+            &authority.address(),
+            None,
+            Some(program_id),
+            program_data,
+            Encoding::Utf8,
+            compression,
+            Format::Json,
+            DataSource::Direct,
+            payload,
+        ));
+        if has_excess_rent {
+            ixs.push(pmp::ix_trim(
+                metadata_pda,
+                &authority.address(),
+                Some(program_id),
+                program_data,
+                &payer.address(),
+            ));
+        }
+        return send_tx(rpc, ixs, payer, &signers, priority_fee, CU_LIMIT_STANDARD);
+    }
+
+    // Large payload path: create an ephemeral keypair buffer following upstream `createBuffer.ts`
+    // (CreateAccount + Allocate(buf, authority=buf) + SetAuthority(buf -> user_authority)),
+    // write chunks, extend metadata if needed, then atomically SetData + optional Trim + Close(buf).
+    let temp_buffer = Keypair::generate();
+    let buffer_addr = temp_buffer.address();
+    let buffer_rent = rpc.get_minimum_balance_for_rent_exemption(target_size)?;
+
+    eprintln!("  {} staging buffer {}", style::dim("Using"), buffer_addr);
+
+    let alloc_signers = [payer, &temp_buffer];
+    let alloc_ixs = vec![
+        pmp::ix_system_create_account(
+            &payer.address(),
+            &buffer_addr,
+            buffer_rent,
+            target_size as u64,
+            &PMP_PROGRAM_ID,
+        ),
+        pmp::ix_allocate(&buffer_addr, true, &buffer_addr, None, None, None),
+        pmp::ix_set_authority(&buffer_addr, &buffer_addr, None, None, Some(&authority.address())),
+    ];
+
+    let alloc_res = send_tx(rpc, alloc_ixs, payer, &alloc_signers, priority_fee, CU_LIMIT_LARGE);
+    if let Err(alloc_err) = alloc_res {
+        // Preflight rejections definitely did not land; for ambiguous transport/timeout errors,
+        // attempt cleanup if visible and always surface the recovery command.
+        if !matches!(alloc_err, CliError::RpcRejected { .. }) {
+            if let Ok(Some(acct)) = rpc.get_account_info(&buffer_addr)
+                && acct.owner == PMP_PROGRAM_ID
+            {
+                let close_ix =
+                    pmp::ix_close(&buffer_addr, &authority.address(), None, None, &payer.address());
+                if let Err(cleanup_err) =
+                    send_tx(rpc, vec![close_ix], payer, &signers, priority_fee, CU_LIMIT_STANDARD)
+                {
+                    return Err(CliError::message(format!(
+                        "{alloc_err}\n\n  Failed to close staging buffer {buffer_addr}: \
+                         {cleanup_err}\n  Reclaim rent with: quasar idl close --buffer \
+                         {buffer_addr} -u {}",
+                        rpc.url()
+                    )));
+                }
+                return Err(alloc_err);
+            }
+            return Err(CliError::message(format!(
+                "{alloc_err}\n\n  If the staging buffer allocation landed on-chain, reclaim rent \
+                 with: quasar idl close --buffer {buffer_addr} -u {}",
+                rpc.url()
+            )));
+        }
+        return Err(alloc_err);
+    }
+
+    let result = (|| -> Result<String, CliError> {
+        for (idx, chunk) in payload.chunks(WRITE_CHUNK_SIZE).enumerate() {
+            let offset = (idx * WRITE_CHUNK_SIZE) as u32;
+            let write_ix = pmp::ix_write(&buffer_addr, &authority.address(), None, offset, chunk);
+            send_tx(rpc, vec![write_ix], payer, &signers, priority_fee, CU_LIMIT_STANDARD)?;
+        }
+
+        // Top up metadata rent and extend in <= 10 KiB increments if growing beyond single-ix realloc.
+        let mut funded_metadata = false;
+        if target_size > current_size.saturating_add(MAX_REALLOC_INCREASE) {
+            let mut remaining = target_size - current_size;
+            while remaining > 0 {
+                let mut batch = Vec::new();
+                if !funded_metadata && needed > 0 {
+                    batch.push(pmp::ix_system_transfer(&payer.address(), metadata_pda, needed));
+                    funded_metadata = true;
+                }
+                for _ in 0..EXTENDS_PER_TX {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let step = remaining.min(MAX_REALLOC_INCREASE) as u16;
+                    batch.push(pmp::ix_extend(
+                        metadata_pda,
+                        &authority.address(),
+                        Some(program_id),
+                        program_data,
+                        step,
+                    ));
+                    remaining -= step as usize;
+                }
+                send_tx(rpc, batch, payer, &signers, priority_fee, CU_LIMIT_LARGE)?;
+            }
+        }
+
+        let mut finalize_ixs = Vec::new();
+        if !funded_metadata && needed > 0 {
+            finalize_ixs.push(pmp::ix_system_transfer(&payer.address(), metadata_pda, needed));
+        }
+        finalize_ixs.push(pmp::ix_set_data(
+            metadata_pda,
+            &authority.address(),
+            Some(&buffer_addr),
+            Some(program_id),
+            program_data,
+            Encoding::Utf8,
+            compression,
+            Format::Json,
+            DataSource::Direct,
+            &[],
+        ));
+        if has_excess_rent {
+            finalize_ixs.push(pmp::ix_trim(
+                metadata_pda,
+                &authority.address(),
+                Some(program_id),
+                program_data,
+                &payer.address(),
+            ));
+        }
+        finalize_ixs.push(pmp::ix_close(
+            &buffer_addr,
+            &authority.address(),
+            None,
+            None,
+            &payer.address(),
+        ));
+
+        send_tx(rpc, finalize_ixs, payer, &signers, priority_fee, CU_LIMIT_LARGE)
+    })();
+
+    if let Err(upload_err) = result {
+        // Check if the staging buffer still exists before attempting cleanup (the finalize tx may
+        // have landed and already closed it even if confirmation timed out).
+        if matches!(rpc.get_account_info(&buffer_addr), Ok(None)) {
+            return Err(upload_err);
+        }
+        let close_ix =
+            pmp::ix_close(&buffer_addr, &authority.address(), None, None, &payer.address());
+        return match send_tx(rpc, vec![close_ix], payer, &signers, priority_fee, CU_LIMIT_STANDARD)
+        {
+            Ok(_) => Err(upload_err),
+            Err(cleanup_err) => Err(CliError::message(format!(
+                "{upload_err}\n\n  Failed to close staging buffer {buffer_addr}: {cleanup_err}\n  \
+                 Reclaim rent with: quasar idl close --buffer {buffer_addr} -u {}",
+                rpc.url()
+            ))),
+        };
+    }
+
+    result
+}
+
+/// Decode a fetched direct UTF-8 PMP metadata account (supports `None`, `Zlib`, and `Gzip`).
+fn decode_metadata_account(account: &AccountInfo) -> Result<(MetadataHeader, String), CliError> {
+    if account.owner != PMP_PROGRAM_ID {
+        return Err(CliError::message(format!(
+            "metadata account is owned by {}, expected Program Metadata Program ({PMP_PROGRAM_ID})",
+            account.owner
+        )));
+    }
+
+    let (header, raw_payload) = MetadataHeader::parse(&account.data)?;
+    if header.data_source != DataSource::Direct {
+        return Err(CliError::message(format!(
+            "unsupported PMP IDL data source {:?} (only Direct on-chain IDLs are supported)",
+            header.data_source
+        )));
+    }
+
+    let decompressed = pmp::decompress_payload(raw_payload, header.compression)?;
+    let content = pmp::decode_utf8_content(&decompressed, header.encoding)?;
+    Ok((header, content))
+}
+
+fn run_init(args: IdlUploadArgs) -> CliResult {
+    let idl_path = resolve_idl_filepath(args.filepath.as_deref())?;
+    let (compact_json, idl_value) = read_and_validate_idl_json(&idl_path)?;
+    let program_id = resolve_program_id(args.program_id.as_deref(), Some(&idl_value))?;
+    warn_if_idl_address_mismatch(&program_id, &idl_value);
+    let (authority, payer_kp) =
+        load_authority_and_payer(args.keypair.as_deref(), args.payer.as_deref())?;
+    let rpc_url = resolve_rpc_url(args.url.as_deref())?;
+    let rpc = RpcClient::new(&rpc_url);
+    let compression: Compression = args.compression.into();
+
+    let sp = style::spinner("Initializing on-chain IDL...");
+    let result = (|| -> Result<(Address, String), CliError> {
+        ensure_pmp_deployed(&rpc)?;
+        let program_data = resolve_program_data(&rpc, &program_id, args.non_canonical, false)?;
+        if !args.non_canonical {
+            validate_canonical_init_authority(
+                &rpc,
+                &program_id,
+                program_data.as_ref(),
+                &authority.address(),
+            )?;
+        }
+        let pda_authority = args.non_canonical.then_some(authority.address());
+        let (metadata_pda, _) =
+            pmp::derive_metadata_pda(&program_id, pda_authority.as_ref(), &IDL_SEED_BYTES);
+        let existing = rpc.get_account_info(&metadata_pda)?;
+        let payload = pmp::compress_payload(&compact_json, compression)?;
+        let sig = initialize_metadata_account(
+            &rpc,
+            &program_id,
+            program_data.as_ref(),
+            &metadata_pda,
+            &payload,
+            compression,
+            &authority,
+            &payer_kp,
+            args.priority_fee,
+            existing.as_ref(),
+        )?;
+        Ok((metadata_pda, sig))
+    })();
+    sp.finish_and_clear();
+
+    let (metadata_pda, sig) = result?;
+    println!("  {} {}", style::success("IDL initialized:"), style::bold(&metadata_pda.to_string()));
+    println!("  {} {}", style::dim("Signature:"), sig);
+    Ok(())
+}
+
+fn run_upgrade(args: IdlUploadArgs) -> CliResult {
+    let idl_path = resolve_idl_filepath(args.filepath.as_deref())?;
+    let (compact_json, idl_value) = read_and_validate_idl_json(&idl_path)?;
+    let program_id = resolve_program_id(args.program_id.as_deref(), Some(&idl_value))?;
+    warn_if_idl_address_mismatch(&program_id, &idl_value);
+    let (authority, payer_kp) =
+        load_authority_and_payer(args.keypair.as_deref(), args.payer.as_deref())?;
+    let rpc_url = resolve_rpc_url(args.url.as_deref())?;
+    let rpc = RpcClient::new(&rpc_url);
+    let compression: Compression = args.compression.into();
+
+    let sp = style::spinner("Upgrading on-chain IDL...");
+    let result = (|| -> Result<(Address, String), CliError> {
+        ensure_pmp_deployed(&rpc)?;
+        let pda_authority = args.non_canonical.then_some(authority.address());
+        let (metadata_pda, _) =
+            pmp::derive_metadata_pda(&program_id, pda_authority.as_ref(), &IDL_SEED_BYTES);
+        let Some(existing) = rpc.get_account_info(&metadata_pda)? else {
+            return Err(CliError::message(format!(
+                "IDL metadata account not found at {metadata_pda}\n\n  Run `quasar idl init` \
+                 first."
+            )));
+        };
+        if existing.owner != PMP_PROGRAM_ID {
+            return Err(CliError::message(format!(
+                "account {metadata_pda} is not owned by the Program Metadata Program"
+            )));
+        }
+        let (header, _) = MetadataHeader::parse(&existing.data)?;
+        let has_explicit_auth = header.authority == Some(authority.address());
+        let program_data =
+            resolve_program_data(&rpc, &program_id, args.non_canonical, has_explicit_auth)?;
+        let payload = pmp::compress_payload(&compact_json, compression)?;
+        let sig = upgrade_metadata_account(
+            &rpc,
+            &program_id,
+            program_data.as_ref(),
+            &metadata_pda,
+            &payload,
+            compression,
+            &authority,
+            &payer_kp,
+            args.priority_fee,
+            &existing,
+        )?;
+        Ok((metadata_pda, sig))
+    })();
+    sp.finish_and_clear();
+
+    let (metadata_pda, sig) = result?;
+    println!("  {} {}", style::success("IDL upgraded:"), style::bold(&metadata_pda.to_string()));
+    println!("  {} {}", style::dim("Signature:"), sig);
+    Ok(())
+}
+
+fn run_fetch(args: IdlFetchArgs) -> CliResult {
+    let program_id = resolve_program_id(args.program_id.as_deref(), None)?;
+    let is_non_canonical = args.non_canonical || args.authority.is_some();
+
+    let pda_authority = if is_non_canonical {
+        let addr = match args.authority.as_deref() {
+            Some(addr_str) => pmp::parse_address(addr_str)?,
+            None => {
+                let kp_path = resolve_keypair_path(args.keypair.as_deref())?;
+                Keypair::from_file(&kp_path)?.address()
+            }
+        };
+        Some(addr)
+    } else {
+        None
+    };
+
+    let (metadata_pda, _) =
+        pmp::derive_metadata_pda(&program_id, pda_authority.as_ref(), &IDL_SEED_BYTES);
+    let rpc_url = resolve_rpc_url(args.url.as_deref())?;
+    let rpc = RpcClient::new(&rpc_url);
+
+    let Some(account) = rpc.get_account_info(&metadata_pda)? else {
+        ensure_pmp_deployed(&rpc)?;
+        return Err(CliError::message(format!(
+            "IDL metadata account not found at {metadata_pda} (program {program_id})"
+        )));
+    };
+
+    let (header, content) = decode_metadata_account(&account)?;
+    let formatted = if header.format == Format::Json {
+        let val: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            CliError::json_parse(format!("fetched PMP JSON metadata at {metadata_pda}"), e)
+        })?;
+        serde_json::to_string_pretty(&val).map_err(|e| CliError::json_serialize("IDL JSON", e))?
+    } else {
+        content
+    };
+
+    if let Some(out_path) = args.out.as_deref() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, format!("{formatted}\n"))
+            .map_err(|e| CliError::io_path("write", out_path, e))?;
+        println!(
+            "  {} {}",
+            style::success("Fetched IDL to"),
+            style::bold(&out_path.display().to_string())
+        );
+    } else {
+        println!("{formatted}");
+    }
+
+    Ok(())
+}
+
+fn run_close(args: IdlCloseArgs) -> CliResult {
+    let (authority, payer_kp) =
+        load_authority_and_payer(args.keypair.as_deref(), args.payer.as_deref())?;
+    let dest = match args.destination.as_deref() {
+        Some(addr) => pmp::parse_address(addr)?,
+        None => payer_kp.address(),
+    };
+    let rpc_url = resolve_rpc_url(args.url.as_deref())?;
+    let rpc = RpcClient::new(&rpc_url);
+    let signers = [&payer_kp, &authority];
+
+    // Direct buffer-close recovery path (`quasar idl close --buffer <ADDRESS>`).
+    if let Some(buffer_str) = args.buffer.as_deref() {
+        let buffer_addr = pmp::parse_address(buffer_str)?;
+        let sp = style::spinner("Closing PMP buffer account...");
+        let result = (|| -> Result<String, CliError> {
+            ensure_pmp_deployed(&rpc)?;
+            let Some(existing) = rpc.get_account_info(&buffer_addr)? else {
+                return Err(CliError::message(format!(
+                    "PMP buffer account not found at {buffer_addr}"
+                )));
+            };
+            if existing.owner != PMP_PROGRAM_ID {
+                return Err(CliError::message(format!(
+                    "account {buffer_addr} is not owned by the Program Metadata Program"
+                )));
+            }
+            if existing.data.first().copied() != Some(AccountDiscriminator::Buffer as u8) {
+                return Err(CliError::message(format!(
+                    "account {buffer_addr} is not a PMP buffer account"
+                )));
+            }
+            let close_ix = pmp::ix_close(&buffer_addr, &authority.address(), None, None, &dest);
+            send_tx(&rpc, vec![close_ix], &payer_kp, &signers, args.priority_fee, CU_LIMIT_STANDARD)
+        })();
+        sp.finish_and_clear();
+
+        let sig = result?;
+        println!(
+            "  {} {}",
+            style::success("PMP buffer closed:"),
+            style::bold(&buffer_addr.to_string())
+        );
+        println!("  {} {}", style::dim("Signature:"), sig);
+        return Ok(());
+    }
+
+    let program_id = resolve_program_id(args.program_id.as_deref(), None)?;
+
+    let sp = style::spinner("Closing on-chain IDL account...");
+    let result = (|| -> Result<(Address, String), CliError> {
+        ensure_pmp_deployed(&rpc)?;
+        let pda_authority = args.non_canonical.then_some(authority.address());
+        let (metadata_pda, _) =
+            pmp::derive_metadata_pda(&program_id, pda_authority.as_ref(), &IDL_SEED_BYTES);
+        let Some(existing) = rpc.get_account_info(&metadata_pda)? else {
+            return Err(CliError::message(format!(
+                "IDL metadata account not found at {metadata_pda}"
+            )));
+        };
+        if existing.owner != PMP_PROGRAM_ID {
+            return Err(CliError::message(format!(
+                "account {metadata_pda} is not owned by the Program Metadata Program"
+            )));
+        }
+
+        // Allow closing by explicit authority even if the target program itself was already closed.
+        let has_explicit_auth = existing.data.len() >= HEADER_LEN
+            && &existing.data[33..65] == authority.address().as_ref();
+        let program_data =
+            resolve_program_data(&rpc, &program_id, args.non_canonical, has_explicit_auth)?;
+
+        let close_ix = pmp::ix_close(
+            &metadata_pda,
+            &authority.address(),
+            Some(&program_id),
+            program_data.as_ref(),
+            &dest,
+        );
+        let sig = send_tx(
+            &rpc,
+            vec![close_ix],
+            &payer_kp,
+            &signers,
+            args.priority_fee,
+            CU_LIMIT_STANDARD,
+        )?;
+        Ok((metadata_pda, sig))
+    })();
+    sp.finish_and_clear();
+
+    let (metadata_pda, sig) = result?;
+    println!(
+        "  {} {}",
+        style::success("IDL account closed:"),
+        style::bold(&metadata_pda.to_string())
+    );
+    println!("  {} {}", style::dim("Signature:"), sig);
+    Ok(())
+}
+
+fn run_set_authority(args: IdlSetAuthorityArgs) -> CliResult {
+    if !args.clear && args.new_authority.is_none() {
+        return Err(CliError::message(
+            "specify `--new-authority <PUBKEY>` or `--clear` to remove the explicit authority",
+        ));
+    }
+
+    let program_id = resolve_program_id(args.program_id.as_deref(), None)?;
+    let new_auth_addr = match args.new_authority.as_deref() {
+        Some(s) => Some(pmp::parse_address(s)?),
+        None => None,
+    };
+    let (authority, payer_kp) =
+        load_authority_and_payer(args.keypair.as_deref(), args.payer.as_deref())?;
+    let rpc_url = resolve_rpc_url(args.url.as_deref())?;
+    let rpc = RpcClient::new(&rpc_url);
+
+    let sp = style::spinner("Updating IDL metadata authority...");
+    let result = (|| -> Result<(Address, String, bool), CliError> {
+        ensure_pmp_deployed(&rpc)?;
+        let (metadata_pda, _) = pmp::derive_metadata_pda(&program_id, None, &IDL_SEED_BYTES);
+        let Some(existing) = rpc.get_account_info(&metadata_pda)? else {
+            return Err(CliError::message(format!(
+                "canonical IDL metadata account not found at {metadata_pda}"
+            )));
+        };
+        if existing.owner != PMP_PROGRAM_ID {
+            return Err(CliError::message(format!(
+                "account {metadata_pda} is not owned by the Program Metadata Program"
+            )));
+        }
+        let (header, _) = MetadataHeader::parse(&existing.data)?;
+        let has_explicit_auth = header.authority == Some(authority.address());
+        let program_data = resolve_program_data(&rpc, &program_id, false, has_explicit_auth)?;
+
+        // Guard against permanently locking the metadata account when clearing explicit authority
+        // on a program whose Loader v3 upgrade authority has been revoked (or is absent).
+        let upgrade_auth_retained = if args.clear {
+            let upgrade_auth = match program_data.as_ref() {
+                Some(pd) => fetch_upgrade_authority(&rpc, Some(pd))?,
+                None => None,
+            };
+            if upgrade_auth.is_none() && !args.force {
+                return Err(CliError::message(format!(
+                    "program {program_id} has no active Loader v3 upgrade authority; clearing the \
+                     explicit metadata authority will permanently lock {metadata_pda} and its \
+                     rent\n\n  Pass --force to confirm."
+                )));
+            }
+            upgrade_auth.is_some()
+        } else {
+            false
+        };
+
+        let signers = [&payer_kp, &authority];
+        let ix = pmp::ix_set_authority(
+            &metadata_pda,
+            &authority.address(),
+            Some(&program_id),
+            program_data.as_ref(),
+            new_auth_addr.as_ref(),
+        );
+        let sig =
+            send_tx(&rpc, vec![ix], &payer_kp, &signers, args.priority_fee, CU_LIMIT_STANDARD)?;
+        Ok((metadata_pda, sig, upgrade_auth_retained))
+    })();
+    sp.finish_and_clear();
+
+    let (metadata_pda, sig, upgrade_auth_retained) = result?;
+    match new_auth_addr {
+        Some(addr) => println!(
+            "  {} {} -> {}",
+            style::success("IDL authority updated:"),
+            style::bold(&metadata_pda.to_string()),
+            style::bold(&addr.to_string())
+        ),
+        None if upgrade_auth_retained => println!(
+            "  {} {} (program upgrade authority retained)",
+            style::success("IDL authority cleared:"),
+            style::bold(&metadata_pda.to_string())
+        ),
+        None => println!(
+            "  {} {} (no remaining upgrade authority; metadata is now locked)",
+            style::success("IDL authority cleared:"),
+            style::bold(&metadata_pda.to_string())
+        ),
+    }
+    println!("  {} {}", style::dim("Signature:"), sig);
+    Ok(())
+}
+
+/// Auto-upload (upsert) the canonical IDL to PMP after `quasar deploy`.
+///
+/// Checks whether PMP is deployed on the target cluster *before* loading local
+/// keypairs, so non-JSON signers (e.g. hardware wallets) still skip cleanly when
+/// deploying to a local validator without PMP.
+pub(crate) fn upload_for_deploy(
+    program_id_str: &str,
+    idl_path: &Path,
+    authority_keypair: Option<&Path>,
+    payer_keypair: Option<&Path>,
+    rpc_url: &str,
+    priority_fee: Option<u64>,
+) -> CliResult {
+    let program_id = pmp::parse_address(program_id_str)?;
+    let (compact_json, local_value) = read_and_validate_idl_json(idl_path)?;
+    warn_if_idl_address_mismatch(&program_id, &local_value);
+
+    let rpc = RpcClient::new(rpc_url);
+
+    // Gracefully skip if PMP is not deployed on this cluster (e.g. fresh localnet) before
+    // attempting to read local JSON keypairs.
+    if !is_pmp_deployed(&rpc)? {
+        println!(
+            "  {}",
+            style::warn(&format!(
+                "Program Metadata Program ({PMP_PROGRAM_ID}) is not deployed on {rpc_url}; \
+                 skipping IDL upload (pass --no-idl to suppress)"
+            ))
+        );
+        return Ok(());
+    }
+
+    let (metadata_pda, _) = pmp::derive_metadata_pda(&program_id, None, &IDL_SEED_BYTES);
+    let existing = rpc.get_account_info(&metadata_pda)?;
+
+    let is_existing_metadata = existing.as_ref().is_some_and(|acct| {
+        acct.owner == PMP_PROGRAM_ID
+            && acct.data.first().copied() == Some(AccountDiscriminator::Metadata as u8)
+    });
+
+    // Skip redundant transactions when direct on-chain IDL JSON already matches locally.
+    if is_existing_metadata
+        && let Some(acct) = existing.as_ref()
+        && let Ok((header, remote_content)) = decode_metadata_account(acct)
+        && header.data_source == DataSource::Direct
+        && let Ok(remote_value) = serde_json::from_str::<serde_json::Value>(&remote_content)
+        && remote_value == local_value
+    {
+        println!(
+            "  {} {}",
+            style::success("IDL already up to date:"),
+            style::bold(&metadata_pda.to_string())
+        );
+        return Ok(());
+    }
+
+    let authority_path = resolve_keypair_path(authority_keypair)?;
+    let authority = Keypair::from_file(&authority_path)?;
+    // Match `solana program deploy`: when `--keypair` is omitted, payer comes from
+    // Solana CLI config rather than charging `--upgrade-authority`.
+    let payer_path = resolve_keypair_path(payer_keypair)?;
+    let payer = Keypair::from_file(&payer_path)?;
+    let program_data = resolve_program_data(&rpc, &program_id, false, false)?;
+
+    let action_label = if is_existing_metadata {
+        "Upgrading on-chain IDL..."
+    } else {
+        "Uploading on-chain IDL..."
+    };
+    let sp = style::spinner(action_label);
+    let payload_res = pmp::compress_payload(&compact_json, Compression::Zlib);
+    let upload_res = payload_res.and_then(|payload| {
+        if let Some(acct) = existing.as_ref()
+            && is_existing_metadata
+        {
+            upgrade_metadata_account(
+                &rpc,
+                &program_id,
+                program_data.as_ref(),
+                &metadata_pda,
+                &payload,
+                Compression::Zlib,
+                &authority,
+                &payer,
+                priority_fee,
+                acct,
+            )
+        } else {
+            validate_canonical_init_authority(
+                &rpc,
+                &program_id,
+                program_data.as_ref(),
+                &authority.address(),
+            )?;
+            initialize_metadata_account(
+                &rpc,
+                &program_id,
+                program_data.as_ref(),
+                &metadata_pda,
+                &payload,
+                Compression::Zlib,
+                &authority,
+                &payer,
+                priority_fee,
+                existing.as_ref(),
+            )
+        }
+    });
+    sp.finish_and_clear();
+
+    let sig = upload_res?;
+    let verb = if is_existing_metadata { "IDL upgraded:" } else { "IDL uploaded:" };
+    println!("  {} {}", style::success(verb), style::bold(&metadata_pda.to_string()));
+    println!("  {} {}", style::dim("Signature:"), sig);
+    Ok(())
 }
 
 #[cfg(test)]
