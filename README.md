@@ -88,8 +88,8 @@ and configuration.
 
 ## Build and test a program
 
-You need Rust 1.97.1 and the Solana 4.3.2 tools, which `cargo build-sbf`
-comes with. The crates are not published yet, so a program depends on them
+You need Rust 1.99.1, the Solana 4.5.0-rc.1 tools, and `cargo-build-sbf`
+(`cargo install --locked cargo-build-sbf@4.5.0`). The crates are not published yet, so a program depends on them
 by path:
 
 ```toml
@@ -151,7 +151,7 @@ error[HasOne]: account `purse` stores `holder` = 1115..XQs, but the account pass
 
 ## Benchmarks
 
-Measured by `make bench` under Agave 4.3.2 through Mollusk: the same
+Measured by `make bench` under Agave 4.5.0-rc.1 through Mollusk: the same
 program in each framework. Full tables and method in `bench/RESULTS.md`.
 
 A system-owned PDA such as this vault can be funded at the address of any bump,

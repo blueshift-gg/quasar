@@ -104,10 +104,10 @@ mod tests {
     #[test]
     #[allow(deprecated)] // the fields `Rent` still has at the pinned version
     fn rent_matches_the_runtime_for_any_threshold() {
-        for exemption_threshold in [2.0, 1.0, 1.5, 0.5] {
+        for exemption_threshold in [2.0f64, 1.0, 1.5, 0.5] {
             let reference = solana_rent::Rent {
-                lamports_per_byte_year: 3480,
-                exemption_threshold,
+                lamports_per_byte: 3480,
+                exemption_threshold: exemption_threshold.to_le_bytes(),
                 burn_percent: 50,
             };
             let rent = Rent {

@@ -1,4 +1,4 @@
-//! Runs a program's SBF build under the pinned runtime profile: Agave 4.3.2
+//! Runs a program's SBF build under the pinned runtime profile: Agave 4.5.0-rc.1
 //! through Mollusk, with every feature of that release enabled.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
@@ -14,7 +14,7 @@ use quasar_lang::account::Kind;
 use solana_account::Account;
 use solana_address::Address;
 use solana_instruction::Instruction;
-pub use solana_instruction::error::InstructionError;
+pub use solana_instruction_error::InstructionError;
 use solana_program_error::ProgramError;
 use solana_sdk_ids::bpf_loader_upgradeable;
 use solana_svm_log_collector::LogCollector;

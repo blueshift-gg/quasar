@@ -6,7 +6,7 @@ bump, so the frameworks that check it prove its bump canonical: each candidate
 from 255 down is hashed and curve-checked until one is off the curve. Quasar,
 Quasar master and the Pinocchio version, which calls `find_program_address`,
 do; anchor-next accepts any bump that gives the address.
-Agave 4.3.2 through Mollusk 0.16.2, every feature enabled; `bench/rivals.sh` pins
+Agave 4.5.0-rc.1 through Mollusk 0.17.1-agave-4.5.0-rc.1, every feature enabled; `bench/rivals.sh` pins
 the other revisions. Programs use platform-tools v1.57 and SBPFv3 except the
 pinned Quasar master multisig, which requires SBPFv0. Compute units include the
 System Program call. Every run

@@ -19,6 +19,7 @@ quasar-lang.workspace = true
 solana-account.workspace = true
 solana-address.workspace = true
 solana-instruction.workspace = true
+solana-instruction-error.workspace = true
 solana-program-error.workspace = true
 solana-sdk-ids.workspace = true
 solana-svm-log-collector.workspace = true

@@ -12,7 +12,7 @@ quasar-lang.workspace = true
 quasar-spl.workspace = true
 
 [dev-dependencies]
-mollusk-svm-programs-token-2022 = "=0.16.2"
+mollusk-svm-programs-token-2022 = "=0.17.1-agave-4.5.0-rc.1"
 quasar-test.workspace = true
 solana-program-option = "=3.0.0"
 solana-program-pack = "=3.1.0"
