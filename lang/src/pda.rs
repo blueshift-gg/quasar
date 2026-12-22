@@ -322,8 +322,10 @@ struct HashBuf {
 /// shares one loop, which inlining would copy and peel at each call (measured).
 ///
 /// # Safety
-/// `buf` is valid for reads and writes, each part points to `len` readable
-/// bytes, and the only part that overlaps `buf` is the bump, at `(*buf).bump`.
+/// `buf` is valid for reads and writes and nothing else accesses it during the
+/// call; `parts` itself does not overlap `buf`; each part points to `len`
+/// readable bytes; and the only part whose bytes overlap `buf` is the bump, at
+/// `(*buf).bump`.
 #[inline(never)]
 unsafe fn find_off_curve(parts: &[RawSlice], buf: *mut HashBuf) -> i64 {
     let mut candidate = i64::from(u8::MAX);
@@ -361,8 +363,10 @@ fn canonical<'b, const N: usize>(
     };
     // SAFETY: `Preimage` is `N + 3` contiguous `RawSlice`s.
     let parts = unsafe { slice::from_raw_parts(ptr::from_ref(&preimage).cast(), N + 3) };
-    // SAFETY: `buf` is exclusively borrowed, and every part points to live
-    // bytes: the seeds, `(*buf).bump`, the program id and the marker.
+    // SAFETY: `buf` is exclusively borrowed, `parts` lives in the separate
+    // local `preimage` (disjoint from `buf`), and every part points to live
+    // bytes: the seeds, `(*buf).bump`, the program id and the marker, with
+    // only the bump overlapping `buf`.
     let bump = unsafe { find_off_curve(parts, buf) };
     if bump < 0 {
         return Err(ProgramError::InvalidSeeds);
@@ -668,5 +672,36 @@ mod tests {
             verify(&address, &seeds, bump.wrapping_sub(1), &program),
             Err(ProgramError::InvalidSeeds)
         );
+    }
+
+    #[test]
+    fn canonical_agrees_with_reference_across_seed_counts() {
+        fn check_count<const N: usize>(seeds: [&[u8]; N]) {
+            let program = Address::new_from_array([0x42; 32]);
+            let reference = Address::find_program_address(&seeds, &program);
+            assert_eq!(find_program_address(&seeds, &program), Ok(reference));
+            assert_eq!(canonical_bump(&reference.0, &seeds, &program), Ok(reference.1));
+        }
+
+        check_count([]);
+        check_count([b"vault"]);
+        check_count([b"escrow", b"maker-key"]);
+        check_count([
+            b"a",
+            b"bc",
+            b"def",
+            b"ghij",
+            b"klmno",
+            b"pqrstu",
+            b"vwxyz01",
+            b"23456789",
+            b"seed-nine",
+            b"seed-ten-x",
+            b"seed-eleven",
+            b"seed-twelve!",
+            b"seed-thirteen",
+            b"seed-fourteen!",
+            b"seed-fifteen-15",
+        ]);
     }
 }

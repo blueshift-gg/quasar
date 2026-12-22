@@ -449,7 +449,7 @@ fn variable_sysvars_load_in_place_and_through_syscalls_under_miri() {
 
 #[test]
 fn canonical_pda_search_reads_and_writes_hash_buf() {
-    use crate::pda::{Seeds, find};
+    use crate::pda::{Seeds, find, is_on_curve};
 
     let program = OWNER;
     let seed = [b"vault".as_slice()];
@@ -457,12 +457,23 @@ fn canonical_pda_search_reads_and_writes_hash_buf() {
     let expected = find(&seed, &program);
     assert_eq!(seeds.canonical(&program), Ok(expected));
 
+    let lower = (0..expected.1)
+        .rev()
+        .find_map(|bump| {
+            let address = Address::derive_address_const(&seed, Some(bump), &program);
+            (!is_on_curve(address.as_array())).then_some(address)
+        })
+        .unwrap();
+    assert_ne!(lower, expected.0);
+
     let other = Address::new_from_array([0x55; 32]);
     assert_ne!(other, expected.0);
-    with_keyed_accounts(&[(expected.0, &[]), (other, &[])], |cursor| {
+    with_keyed_accounts(&[(expected.0, &[]), (lower, &[]), (other, &[])], |cursor| {
         let canonical = cursor.load::<UncheckedAccount>(false).unwrap();
+        let lower_account = cursor.load::<UncheckedAccount>(false).unwrap();
         let wrong = cursor.load::<UncheckedAccount>(false).unwrap();
         assert_eq!(seeds.bump_of(&canonical, &program), Ok(expected.1));
+        assert_eq!(seeds.bump_of(&lower_account, &program), Err(ProgramError::InvalidSeeds));
         assert_eq!(seeds.bump_of(&wrong, &program), Err(ProgramError::InvalidSeeds));
     });
 }
