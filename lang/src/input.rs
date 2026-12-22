@@ -37,8 +37,10 @@ const REALLOC_RESERVE: usize = 10 * 1024;
 #[inline(always)]
 pub(crate) const fn entry_size(data_len: usize) -> usize {
     // `next_multiple_of(8)` without its overflow check: `data_len` comes from
-    // the runtime and is at most 10 MiB.
-    ((size_of::<Header>() + data_len + REALLOC_RESERVE + 7) & !7) + size_of::<u64>()
+    // the runtime and is at most 10 MiB. The rent epoch is added inside the
+    // mask so that it folds into the constants, saving an instruction per
+    // account whose length is not fixed.
+    (size_of::<Header>() + data_len + REALLOC_RESERVE + size_of::<u64>() + 7) & !7
 }
 
 /// Privileges a wrapper requires, as bits of an entry's first four bytes read

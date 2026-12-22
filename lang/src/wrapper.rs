@@ -128,9 +128,13 @@ pub trait Wrapper: Sized {
 
     /// Adds lamports. Any writable account can receive them.
     fn add_lamports(&mut self, lamports: u64) -> Result {
-        let balance =
-            self.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?;
-        self.entry_mut().set_lamports(balance);
+        let current = self.lamports();
+        // `!lamports` is `u64::MAX - lamports`, the most the account can hold
+        // before the sum overflows; cheaper on SBF than `checked_add`.
+        if current > !lamports {
+            return Err(ProgramError::ArithmeticOverflow);
+        }
+        self.entry_mut().set_lamports(current + lamports);
         Ok(())
     }
 }
@@ -317,4 +321,41 @@ impl<P: ProgramId> Wrapper for Program<P> {
     }
 
     entry_accessors!();
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use super::*;
+    use crate::input::{Cursor, Header, NOT_DUPLICATE, entry_size};
+
+    #[test]
+    fn add_lamports_checks_overflow_boundary() {
+        const WORDS: usize = (size_of::<u64>() + entry_size(0)) / size_of::<u64>();
+        let mut input = [0u64; WORDS];
+        input[0] = 1;
+        let header = Header {
+            dup: NOT_DUPLICATE,
+            is_signer: 0,
+            is_writable: 1,
+            executable: 0,
+            resize_delta: 0,
+            key: Address::new_from_array([1; 32]),
+            owner: SystemProgram::ID,
+            lamports: u64::MAX - 5,
+            data_len: 0,
+        };
+        let bytes = input.as_mut_ptr().cast::<u8>();
+        // SAFETY: the header fits after the count, inside the buffer.
+        unsafe { bytes.add(size_of::<u64>()).cast::<Header>().write(header) };
+        // SAFETY: the buffer is laid out like the runtime's input.
+        let mut cursor = unsafe { Cursor::new(bytes, &SystemProgram::ID) };
+        let mut account = cursor.load::<UncheckedAccount>(true).unwrap();
+
+        assert_eq!(account.add_lamports(5), Ok(()));
+        assert_eq!(account.lamports(), u64::MAX);
+        assert_eq!(account.add_lamports(1), Err(ProgramError::ArithmeticOverflow));
+        assert_eq!(account.lamports(), u64::MAX);
+    }
 }
