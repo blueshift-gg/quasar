@@ -494,6 +494,9 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
         }
     }
 
+    // Inlined so the caller's constant `recheck`s fold away; out of line, each
+    // account's is tested and called through a pointer (measured).
+    #[inline(always)]
     pub fn invoke(self) -> Result {
         let rechecks = self.rechecks();
         // SAFETY: no signer seeds.
@@ -502,6 +505,7 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
     }
 
     /// Invokes with `signer` signing for its PDA.
+    #[inline(always)]
     pub fn invoke_signed<const S: usize>(self, signer: &SignerSeeds<'_, S>) -> Result {
         let seeds = SignerSlices {
             seeds: signer.seeds.map(RawSlice::new),
@@ -525,6 +529,7 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
         rechecks
     }
 
+    #[inline(always)]
     fn recheck_changed(&self, rechecks: [Option<Recheck>; N]) -> Result {
         for (account, recheck) in self.accounts.iter().zip(rechecks) {
             if let Some(recheck) = recheck {

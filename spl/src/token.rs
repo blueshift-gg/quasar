@@ -407,6 +407,7 @@ pub fn burn<'a, C: Callee, F: Wrapper, M: Wrapper, A: Wrapper>(
 }
 
 /// An instruction whose one field is an amount.
+#[inline(always)]
 fn with_amount(instruction: u8, amount: u64) -> [u8; 9] {
     let mut data = [instruction; 9];
     data[1..].copy_from_slice(&amount.to_le_bytes());
@@ -487,6 +488,7 @@ pub struct Check<'a> {
 }
 
 impl Check<'_> {
+    #[inline(always)]
     pub fn check(&self, account: &impl Deref<Target = TokenAccountView>) -> Result {
         if self.mint.is_some_and(|mint| account.mint() != mint.key()) {
             return Err(Error::Mint.into());
