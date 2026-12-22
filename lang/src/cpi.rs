@@ -450,6 +450,10 @@ fn recheck<W: Wrapper>(entry: &Entry, callees: &[Address]) -> Result {
     input::finish::<W>(unsafe { entry.alias() }).map(drop)
 }
 
+/// The most bytes of accounts and data an inlined call builds in its caller's
+/// stack frame, which SBF limits to 4 KB; a larger call has its own frame.
+const INLINE_BUFFERS: usize = 2048;
+
 /// A call to `P`, ready to invoke.
 #[must_use = "a call does nothing until it is invoked"]
 pub struct Cpi<'a, P, const N: usize, const D: usize> {
@@ -500,7 +504,7 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
     pub fn invoke(self) -> Result {
         let rechecks = self.rechecks();
         // SAFETY: no signer seeds.
-        unsafe { self.call(&[], D) };
+        unsafe { Self::CALL(&self, &[], D) };
         self.recheck_changed(rechecks)
     }
 
@@ -514,7 +518,7 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
         let signers = [RawSlice { addr: ptr::from_ref(&seeds).cast(), len: S as u64 + 1 }];
         let rechecks = self.rechecks();
         // SAFETY: `SignerSlices` is `S + 1` contiguous `RawSlice`s.
-        unsafe { self.call(&signers, D) };
+        unsafe { Self::CALL(&self, &signers, D) };
         self.recheck_changed(rechecks)
     }
 
@@ -537,6 +541,22 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
             }
         }
         Ok(())
+    }
+
+    /// `call`, out of line if its buffers are too large for the caller's frame.
+    const CALL: unsafe fn(&Self, &[RawSlice], usize) =
+        if N * size_of::<(SolAccountMeta, SolAccountInfo)>() + D > INLINE_BUFFERS {
+            Self::call_apart
+        } else {
+            Self::call
+        };
+
+    /// # Safety
+    /// As `call`.
+    #[inline(never)]
+    unsafe fn call_apart(&self, signers: &[RawSlice], data_len: usize) {
+        // SAFETY: as the caller promised.
+        unsafe { self.call(signers, data_len) }
     }
 
     /// # Safety
@@ -591,10 +611,13 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
 
 /// A call that submits a checked prefix of its data buffer.
 /// Fixed-size calls retain their original layout and compile-time length.
+/// `len` comes first so that `Result`'s error does not overlap the first
+/// account's `recheck`, which would then no longer fold away (measured).
 #[must_use = "a call does nothing until it is invoked"]
+#[repr(C)]
 pub struct CpiWithDataLen<'a, P, const N: usize, const D: usize> {
-    call: Cpi<'a, P, N, D>,
     len: usize,
+    call: Cpi<'a, P, N, D>,
 }
 
 impl<P: ProgramIds, const N: usize, const D: usize> CpiWithDataLen<'_, P, N, D> {
