@@ -446,3 +446,23 @@ fn variable_sysvars_load_in_place_and_through_syscalls_under_miri() {
         assert_eq!(StakeHistory::get_entry(11).unwrap(), None);
     });
 }
+
+#[test]
+fn canonical_pda_search_reads_and_writes_hash_buf() {
+    use crate::pda::{Seeds, find};
+
+    let program = OWNER;
+    let seed = [b"vault".as_slice()];
+    let seeds = Seeds::new(seed);
+    let expected = find(&seed, &program);
+    assert_eq!(seeds.canonical(&program), Ok(expected));
+
+    let other = Address::new_from_array([0x55; 32]);
+    assert_ne!(other, expected.0);
+    with_keyed_accounts(&[(expected.0, &[]), (other, &[])], |cursor| {
+        let canonical = cursor.load::<UncheckedAccount>(false).unwrap();
+        let wrong = cursor.load::<UncheckedAccount>(false).unwrap();
+        assert_eq!(seeds.bump_of(&canonical, &program), Ok(expected.1));
+        assert_eq!(seeds.bump_of(&wrong, &program), Err(ProgramError::InvalidSeeds));
+    });
+}

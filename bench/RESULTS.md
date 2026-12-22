@@ -15,7 +15,7 @@ tries 3 bumps.
 
 | Implementation | deposit (CU) | withdraw (CU) | binary (bytes) |
 |---|---:|---:|---:|
-| Quasar, this repository | 2187 | 2225 | 4712 |
+| Quasar, this repository | 2188 | 2216 | 4448 |
 | Quasar master (b0de7db) | 2198 | 2219 | 5680 |
 | anchor-next v2 (2cdb58b) | 2344 | 2391 | 6720 |
 | Pinocchio 0.12.0, by hand | 5758 | 5771 | 4600 |
@@ -28,7 +28,7 @@ the program owns, and withdrawals take lamports straight out, with no call.
 
 | Implementation | deposit (CU) | withdraw (CU) | binary (bytes) |
 |---|---:|---:|---:|
-| Quasar, this repository | 2186 | 1035 | 3880 |
+| Quasar, this repository | 2186 | 1037 | 3792 |
 | Quasar master (b0de7db) | 2196 | 1035 | 4800 |
 
 ## Escrow
@@ -43,8 +43,8 @@ A by `take`.
 
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 21010 | 22892 | 10611 | 28592 |
-| the same, built with `debug` | 22067 | 24000 | 11179 | 91000 |
+| Quasar, this repository | 21013 | 22892 | 10611 | 28448 |
+| the same, built with `debug` | 22078 | 24000 | 11179 | 90936 |
 | Quasar master (b0de7db) | 21002 | 22872 | 10574 | 41584 |
 
 ## Multisig
@@ -55,7 +55,7 @@ sizes the configuration to its content.
 
 | Implementation | create (CU) | deposit (CU) | execute (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 2029 | 1960 | 2380 | 23920 |
+| Quasar, this repository | 2029 | 1965 | 2380 | 23440 |
 | Quasar master (b0de7db) | 3347 | 1948 | 2436 | 26440 |
 
 ## AMM
@@ -66,8 +66,8 @@ LP mint; the deposit is the first.
 
 | Implementation | initialize (CU) | deposit (CU) | swap (CU) | withdraw (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|---:|
-| Quasar, this repository | 20023 | 17733 | 12073 | 17921 | 42584 |
-| the same, built with `debug` | 21241 | 19015 | 12962 | 19157 | 112392 |
+| Quasar, this repository | 20033 | 17733 | 12073 | 17921 | 42576 |
+| the same, built with `debug` | 21254 | 19015 | 12962 | 19157 | 112368 |
 
 ## On p-token
 
@@ -79,7 +79,7 @@ do associated token accounts go through it.
 
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 8565 | 6927 | 3152 | 28592 |
+| Quasar, this repository | 8568 | 6927 | 3152 | 28448 |
 | Quasar master (b0de7db) | 8557 | 6907 | 3115 | 41584 |
 
 What each instruction's compute units go to: the programs it calls, the
@@ -88,7 +88,7 @@ instruction, and what is left: the program's own code and its syscalls.
 
 | Instruction | total | called programs | calls | calls (CU) | System | left |
 |---|---:|---:|---:|---:|---:|---:|
-| Quasar, this repository, make | 8565 | 576 | 6 | 5676 | 450 | 1863 |
+| Quasar, this repository, make | 8568 | 576 | 6 | 5676 | 450 | 1866 |
 | Quasar, this repository, take | 6927 | 528 | 5 | 4730 | 150 | 1519 |
 | Quasar, this repository, refund | 3152 | 201 | 2 | 1892 | 0 | 1059 |
 | Quasar master (b0de7db), make | 8557 | 576 | 6 | 5676 | 450 | 1855 |

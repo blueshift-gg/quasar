@@ -308,28 +308,89 @@ fn find_bump<const N: usize>(key: &Address, seeds: &[&[u8]; N], program: &Addres
     found.map(|((), bump)| bump).ok_or(ProgramError::InvalidSeeds)
 }
 
+/// The hash and the bump byte it is made from, adjacent so that
+/// `find_off_curve` addresses both from one register.
+#[repr(C)]
+struct HashBuf {
+    hash: MaybeUninit<[u8; 32]>,
+    bump: u8,
+}
+
+/// Hashes `parts` for each bump from 255 down until the hash is off the curve;
+/// leaves that address in `(*buf).hash` and returns its bump, or -1 if no bump
+/// gives one. Out of line and not generic: every instruction and seed count
+/// shares one loop, which inlining would copy and peel at each call (measured).
+///
+/// # Safety
+/// `buf` is valid for reads and writes, each part points to `len` readable
+/// bytes, and the only part that overlaps `buf` is the bump, at `(*buf).bump`.
+#[inline(never)]
+unsafe fn find_off_curve(parts: &[RawSlice], buf: *mut HashBuf) -> i64 {
+    let mut candidate = i64::from(u8::MAX);
+    while candidate >= 0 {
+        // SAFETY: `buf` is valid for writes.
+        unsafe { (&raw mut (*buf).bump).write(candidate as u8) };
+        // SAFETY: `buf` is valid, and no part overlaps `hash`.
+        let hash = unsafe { &mut (*buf).hash };
+        // SAFETY: forwarded from this function's contract; `bump` was just written.
+        let address = unsafe { syscalls::sha256(parts, hash) };
+        if off_curve(address) {
+            return candidate;
+        }
+        candidate -= 1;
+    }
+    candidate
+}
+
+/// The canonical address, left in `buf`, and its bump: each bump, from 255
+/// down, costs one `sol_sha256` and one `sol_curve_validate_point`.
+#[inline(always)]
+fn canonical<'b, const N: usize>(
+    seeds: &[&[u8]; N],
+    program: &Address,
+    buf: &'b mut MaybeUninit<HashBuf>,
+) -> Result<(&'b [u8; 32], u8)> {
+    const { assert!(N < MAX_SEEDS, "a PDA has at most 15 seeds: the bump is the 16th") };
+    let buf = buf.as_mut_ptr();
+    let preimage = Preimage {
+        seeds: seeds.map(RawSlice::new),
+        // SAFETY: `buf` points to a `HashBuf`; this takes a field's address without reading it.
+        bump: RawSlice { addr: unsafe { &raw const (*buf).bump }, len: 1 },
+        program: RawSlice::new(program.as_ref()),
+        marker: RawSlice::new(PDA_MARKER),
+    };
+    // SAFETY: `Preimage` is `N + 3` contiguous `RawSlice`s.
+    let parts = unsafe { slice::from_raw_parts(ptr::from_ref(&preimage).cast(), N + 3) };
+    // SAFETY: `buf` is exclusively borrowed, and every part points to live
+    // bytes: the seeds, `(*buf).bump`, the program id and the marker.
+    let bump = unsafe { find_off_curve(parts, buf) };
+    if bump < 0 {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    // SAFETY: a bump was found, so `sha256` wrote the hash.
+    Ok((unsafe { (*buf).hash.assume_init_ref() }, bump as u8))
+}
+
 /// The canonical bump, if `seeds` derive `key` from it.
+#[inline(always)]
 fn canonical_bump<const N: usize>(
     key: &Address,
     seeds: &[&[u8]; N],
     program: &Address,
 ) -> Result<u8> {
-    let is_key = |address: &[u8; 32]| off_curve(address).then(|| address == key.as_array());
-    match search(seeds, program, ALL_BUMPS, is_key) {
-        Some((true, bump)) => Ok(bump),
-        _ => Err(ProgramError::InvalidSeeds),
-    }
+    let mut buf = MaybeUninit::uninit();
+    let (address, bump) = canonical(seeds, program, &mut buf)?;
+    if address == key.as_array() { Ok(bump) } else { Err(ProgramError::InvalidSeeds) }
 }
 
-/// The address and canonical bump for `seeds`, found at run time: each bump,
-/// from 255 down, costs one `sol_sha256` and one `sol_curve_validate_point`.
+/// The address and canonical bump for `seeds`, found at run time.
 fn find_program_address<const N: usize>(
     seeds: &[&[u8]; N],
     program: &Address,
 ) -> Result<(Address, u8)> {
-    let address =
-        |address: &[u8; 32]| off_curve(address).then(|| Address::new_from_array(*address));
-    search(seeds, program, ALL_BUMPS, address).ok_or(ProgramError::InvalidSeeds)
+    let mut buf = MaybeUninit::uninit();
+    let (address, bump) = canonical(seeds, program, &mut buf)?;
+    Ok((Address::new_from_array(*address), bump))
 }
 
 #[inline(always)]
@@ -582,8 +643,19 @@ mod tests {
             let found = find(&seeds, &program);
             prop_assert_eq!(found, Address::find_program_address(&seeds, &program));
             prop_assert_eq!(find_program_address(&seeds, &program), Ok(found));
+            prop_assert_eq!(canonical_bump(&found.0, &seeds, &program), Ok(found.1));
             prop_assert_eq!(find_bump(&found.0, &seeds, &program), Ok(found.1));
             prop_assert_eq!(verify(&found.0, &seeds, found.1, &program), Ok(()));
+            if let Some((lower, lower_bump)) = (0..found.1).rev().find_map(|bump| {
+                let address = Address::derive_address_const(&seeds, Some(bump), &program);
+                (!is_on_curve(address.as_array())).then_some((address, bump))
+            }) {
+                prop_assert_eq!(
+                    canonical_bump(&lower, &seeds, &program),
+                    Err(ProgramError::InvalidSeeds)
+                );
+                prop_assert_eq!(find_bump(&lower, &seeds, &program), Ok(lower_bump));
+            }
         }
     }
 
