@@ -162,7 +162,7 @@ the canonical bump.
 
 | Vault (deposit / withdraw CU, binary bytes) | |
 |---|---|
-| Quasar, this repository | 2187 / 2225, 4712 |
+| Quasar, this repository | 2186 / 2224, 4696 |
 | Quasar master | 2198 / 2219, 5680 |
 | anchor-next v2 | 2344 / 2391, 6720 |
 | Pinocchio, by hand | 5758 / 5771, 4600 |
