@@ -11,4 +11,9 @@ help: the trait `Accounts<Other>` is not implemented for `Withdraw`
 20 | #[derive(Accounts)]
    |          ^^^^^^^^
    = help: for that trait implementation, expected `Amount`, found `Other`
+note: required by a bound in `quasar_lang::context::Instruction::Accounts`
+  --> $WORKSPACE/lang/src/context.rs
+   |
+   |     type Accounts: Accounts<Self::Data>;
+   |                    ^^^^^^^^^^^^^^^^^^^^ required by this bound in `Instruction::Accounts`
    = note: this error originates in the derive macro `Accounts` (in Nightly builds, run with -Z macro-backtrace for more info)

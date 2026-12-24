@@ -408,11 +408,7 @@ impl ::quasar_lang::client::ClientAccounts for Deposit {
             .flatten()
             .collect()
     }
-}
-impl Deposit {
-    /// The checks the calls in `__Vouches` make, which loading
-    /// these accounts for that handler leaves out.
-    pub fn elided<__Vouches: ::quasar_lang::cpi::Vouches>() -> ::quasar_lang::client::Vec<
+    fn elided<__Vouches: ::quasar_lang::cpi::Vouches>() -> ::quasar_lang::client::Vec<
         ::quasar_lang::client::String,
     > {
         let mut elided = ::quasar_lang::client::Vec::new();
@@ -722,11 +718,7 @@ impl ::quasar_lang::client::ClientAccounts for Withdraw {
             .flatten()
             .collect()
     }
-}
-impl Withdraw {
-    /// The checks the calls in `__Vouches` make, which loading
-    /// these accounts for that handler leaves out.
-    pub fn elided<__Vouches: ::quasar_lang::cpi::Vouches>() -> ::quasar_lang::client::Vec<
+    fn elided<__Vouches: ::quasar_lang::cpi::Vouches>() -> ::quasar_lang::client::Vec<
         ::quasar_lang::client::String,
     > {
         let mut elided = ::quasar_lang::client::Vec::new();
@@ -776,22 +768,18 @@ mod lamport_vault {
         system_program.transfer(user, vault, ctx.data.amount).invoke()
     }
     /// The `deposit` instruction: its discriminator, and how to build or call it.
-    pub mod deposit {
-        use super::*;
+    #[allow(non_camel_case_types)]
+    pub enum deposit {}
+    impl ::quasar_lang::cpi::Vouches for deposit {}
+    impl ::quasar_lang::context::Instruction for deposit {
+        type Accounts = Deposit;
+        type Data = Amount;
+        const NAME: &'static str = "deposit";
+        const DISCRIMINATOR: &'static [u8] = &[0u8];
+    }
+    impl deposit {
         /// This instruction's discriminator.
         pub const DISCRIMINATOR: [u8; 1usize] = [0u8];
-        /// What the handler's calls check, so the accounts' loads need not.
-        pub struct Vouched;
-        impl ::quasar_lang::cpi::Vouches for Vouched {
-            const VOUCHES: &'static [(
-                &'static str,
-                &'static [::quasar_lang::cpi::Call],
-            )] = &[];
-        }
-        /// Its accounts' fields, for `#[program]` to check.
-        pub const FIELDS: &[::quasar_lang::field::FieldInfo] = <Deposit as ::quasar_lang::context::Accounts<
-            Amount,
-        >>::FIELDS;
         /// Calls it from another program, with the accounts in the order
         /// its accounts struct declares them.
         pub fn cpi<'a, const N: usize>(
@@ -804,46 +792,17 @@ mod lamport_vault {
             N,
             { 1usize + <Amount as ::quasar_lang::data::InstructionData>::SIZE },
         > {
-            let data = ::quasar_lang::data::encode(&DISCRIMINATOR, &data);
+            let data = ::quasar_lang::data::encode(&Self::DISCRIMINATOR, &data);
             ::quasar_lang::cpi::Cpi::new(program, accounts, data)
         }
+    }
+    impl deposit {
         /// The instruction, for a client or a test.
         pub fn instruction(
             accounts: <Deposit as ::quasar_lang::client::ClientAccounts>::Keys,
             data: Amount,
         ) -> ::quasar_lang::client::Instruction {
-            let bytes: [u8; {
-                1usize + <Amount as ::quasar_lang::data::InstructionData>::SIZE
-            }] = ::quasar_lang::data::encode(&DISCRIMINATOR, &data);
-            ::quasar_lang::client::Instruction {
-                program_id: crate::ID,
-                accounts: <Deposit as ::quasar_lang::client::ClientAccounts>::metas(
-                    accounts,
-                    crate::ID,
-                ),
-                data: ::quasar_lang::client::Vec::from(bytes),
-            }
-        }
-        /// This instruction's IDL entry.
-        pub fn idl() -> ::quasar_lang::client::IdlInstruction {
-            ::quasar_lang::client::IdlInstruction {
-                name: "deposit",
-                discriminator: &DISCRIMINATOR,
-                accounts: <Deposit as ::quasar_lang::client::ClientAccounts>::idl_accounts(),
-                args: ::quasar_lang::client::Vec::from(
-                    <Amount as ::quasar_lang::data::InstructionData>::IDL,
-                ),
-            }
-        }
-        /// The checks loading its accounts leaves to its calls.
-        pub fn elided() -> ::quasar_lang::client::Vec<::quasar_lang::client::String> {
-            <Deposit>::elided::<Vouched>()
-        }
-        /// Account and event kinds referenced by this instruction.
-        pub fn idl_kinds() -> ::quasar_lang::client::Vec<
-            ::quasar_lang::client::IdlKind,
-        > {
-            <Deposit as ::quasar_lang::client::ClientAccounts>::idl_kinds()
+            ::quasar_lang::client::instruction::<Self>(crate::ID, accounts, &data)
         }
     }
     #[inline(always)]
@@ -853,22 +812,18 @@ mod lamport_vault {
         user.add_lamports(ctx.data.amount)
     }
     /// The `withdraw` instruction: its discriminator, and how to build or call it.
-    pub mod withdraw {
-        use super::*;
+    #[allow(non_camel_case_types)]
+    pub enum withdraw {}
+    impl ::quasar_lang::cpi::Vouches for withdraw {}
+    impl ::quasar_lang::context::Instruction for withdraw {
+        type Accounts = Withdraw;
+        type Data = Amount;
+        const NAME: &'static str = "withdraw";
+        const DISCRIMINATOR: &'static [u8] = &[1u8];
+    }
+    impl withdraw {
         /// This instruction's discriminator.
         pub const DISCRIMINATOR: [u8; 1usize] = [1u8];
-        /// What the handler's calls check, so the accounts' loads need not.
-        pub struct Vouched;
-        impl ::quasar_lang::cpi::Vouches for Vouched {
-            const VOUCHES: &'static [(
-                &'static str,
-                &'static [::quasar_lang::cpi::Call],
-            )] = &[];
-        }
-        /// Its accounts' fields, for `#[program]` to check.
-        pub const FIELDS: &[::quasar_lang::field::FieldInfo] = <Withdraw as ::quasar_lang::context::Accounts<
-            Amount,
-        >>::FIELDS;
         /// Calls it from another program, with the accounts in the order
         /// its accounts struct declares them.
         pub fn cpi<'a, const N: usize>(
@@ -881,46 +836,17 @@ mod lamport_vault {
             N,
             { 1usize + <Amount as ::quasar_lang::data::InstructionData>::SIZE },
         > {
-            let data = ::quasar_lang::data::encode(&DISCRIMINATOR, &data);
+            let data = ::quasar_lang::data::encode(&Self::DISCRIMINATOR, &data);
             ::quasar_lang::cpi::Cpi::new(program, accounts, data)
         }
+    }
+    impl withdraw {
         /// The instruction, for a client or a test.
         pub fn instruction(
             accounts: <Withdraw as ::quasar_lang::client::ClientAccounts>::Keys,
             data: Amount,
         ) -> ::quasar_lang::client::Instruction {
-            let bytes: [u8; {
-                1usize + <Amount as ::quasar_lang::data::InstructionData>::SIZE
-            }] = ::quasar_lang::data::encode(&DISCRIMINATOR, &data);
-            ::quasar_lang::client::Instruction {
-                program_id: crate::ID,
-                accounts: <Withdraw as ::quasar_lang::client::ClientAccounts>::metas(
-                    accounts,
-                    crate::ID,
-                ),
-                data: ::quasar_lang::client::Vec::from(bytes),
-            }
-        }
-        /// This instruction's IDL entry.
-        pub fn idl() -> ::quasar_lang::client::IdlInstruction {
-            ::quasar_lang::client::IdlInstruction {
-                name: "withdraw",
-                discriminator: &DISCRIMINATOR,
-                accounts: <Withdraw as ::quasar_lang::client::ClientAccounts>::idl_accounts(),
-                args: ::quasar_lang::client::Vec::from(
-                    <Amount as ::quasar_lang::data::InstructionData>::IDL,
-                ),
-            }
-        }
-        /// The checks loading its accounts leaves to its calls.
-        pub fn elided() -> ::quasar_lang::client::Vec<::quasar_lang::client::String> {
-            <Withdraw>::elided::<Vouched>()
-        }
-        /// Account and event kinds referenced by this instruction.
-        pub fn idl_kinds() -> ::quasar_lang::client::Vec<
-            ::quasar_lang::client::IdlKind,
-        > {
-            <Withdraw as ::quasar_lang::client::ClientAccounts>::idl_kinds()
+            ::quasar_lang::client::instruction::<Self>(crate::ID, accounts, &data)
         }
     }
 }
@@ -931,86 +857,62 @@ pub mod program {
     pub type LamportVault = crate::__Program;
 }
 const _: () = ::quasar_lang::account::one_width(
-    &[lamport_vault::deposit::FIELDS, lamport_vault::withdraw::FIELDS],
+    &[
+        <lamport_vault::deposit as ::quasar_lang::context::Instruction>::FIELDS,
+        <lamport_vault::withdraw as ::quasar_lang::context::Instruction>::FIELDS,
+    ],
 );
 /// This program's interface, from the constants it dispatches on.
 pub fn idl() -> ::quasar_lang::client::Idl {
-    let mut kinds = ::quasar_lang::client::Vec::new();
-    for kind in [
-        lamport_vault::deposit::idl_kinds(),
-        lamport_vault::withdraw::idl_kinds(),
-    ]
-        .into_iter()
-        .flatten()
-    {
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
-        }
-    }
-    ::quasar_lang::client::Idl {
-        address: crate::ID,
-        name: "lamport_vault",
-        instructions: ::quasar_lang::client::Vec::from([
-            lamport_vault::deposit::idl(),
-            lamport_vault::withdraw::idl(),
-        ]),
-        kinds,
-    }
+    ::quasar_lang::client::Idl::new(
+        crate::ID,
+        "lamport_vault",
+        [
+            ::quasar_lang::client::idl_entry::<lamport_vault::deposit>(),
+            ::quasar_lang::client::idl_entry::<lamport_vault::withdraw>(),
+        ],
+    )
 }
 /// Each check an instruction leaves to a call it always makes,
 /// one per line: `instruction.account: check`.
 pub fn elisions() -> ::quasar_lang::client::String {
-    let mut lines = ::quasar_lang::client::String::new();
-    for elided in lamport_vault::deposit::elided() {
-        lines.push_str("deposit");
-        lines.push('.');
-        lines.push_str(&elided);
-        lines.push('\n');
-    }
-    for elided in lamport_vault::withdraw::elided() {
-        lines.push_str("withdraw");
-        lines.push('.');
-        lines.push_str(&elided);
-        lines.push('\n');
-    }
-    lines
+    ::quasar_lang::client::elisions([
+        ::quasar_lang::client::elided_entry::<lamport_vault::deposit>(),
+        ::quasar_lang::client::elided_entry::<lamport_vault::withdraw>(),
+    ])
 }
 #[allow(unexpected_cfgs)]
 const _: () = {
-    fn dispatch(
-        discriminator: [u8; 1usize],
-        data: &[u8],
-        cursor: ::quasar_lang::input::Cursor,
-    ) -> ::quasar_lang::Result {
-        match discriminator {
-            lamport_vault::deposit::DISCRIMINATOR => {
-                ::quasar_lang::context::run::<
-                    _,
-                    _,
-                    _,
-                    lamport_vault::deposit::Vouched,
-                >(cursor, data, lamport_vault::deposit)
-            }
-            lamport_vault::withdraw::DISCRIMINATOR => {
-                ::quasar_lang::context::run::<
-                    _,
-                    _,
-                    _,
-                    lamport_vault::withdraw::Vouched,
-                >(cursor, data, lamport_vault::withdraw)
-            }
-            _ => {
-                ::core::result::Result::Err(
-                    ::quasar_lang::ProgramError::InvalidInstructionData,
-                )
-            }
-        }
-    }
     #[unsafe(export_name = "lamport_vault__quasar_entrypoint")]
     /// # Safety
     /// Called only by the runtime, with its serialized input and, in r2,
     /// the instruction data.
     pub unsafe extern "C" fn entrypoint(input: *mut u8, data: *const u8) -> u64 {
+        fn dispatch(
+            discriminator: [u8; 1usize],
+            data: &[u8],
+            cursor: ::quasar_lang::input::Cursor,
+        ) -> ::quasar_lang::Result {
+            match discriminator {
+                lamport_vault::deposit::DISCRIMINATOR => {
+                    ::quasar_lang::context::run::<
+                        lamport_vault::deposit,
+                        _,
+                    >(cursor, data, lamport_vault::deposit)
+                }
+                lamport_vault::withdraw::DISCRIMINATOR => {
+                    ::quasar_lang::context::run::<
+                        lamport_vault::withdraw,
+                        _,
+                    >(cursor, data, lamport_vault::withdraw)
+                }
+                _ => {
+                    ::core::result::Result::Err(
+                        ::quasar_lang::ProgramError::InvalidInstructionData,
+                    )
+                }
+            }
+        }
         unsafe { ::quasar_lang::context::entrypoint(input, data, &crate::ID, dispatch) }
     }
 };

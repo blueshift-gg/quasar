@@ -57,3 +57,28 @@ fn qualified_attr_raw_ident_cfg_and_underscores() {
     // Ensure elisions() also works with cfg-gated and raw-ident handlers.
     let _ = elisions();
 }
+
+/// Accounts struct named `Vouched` must not be shadowed by generated items.
+#[derive(Accounts)]
+pub struct Vouched {
+    /// Signer account.
+    pub user: Signer,
+}
+
+mod relative_and_vouched {
+    use quasar_lang::prelude::*;
+
+    // No `use super::*;` here: `super::Vouched` resolves directly in the
+    // handler's module without being pushed one module deeper.
+    #[allow(dead_code)]
+    #[instruction(0)]
+    pub fn check(_ctx: Ctx<super::Vouched>) -> Result {
+        Ok(())
+    }
+}
+
+#[test]
+fn relative_ctx_and_vouched_struct_compile() {
+    let ix = relative_and_vouched::check::instruction(Address::default(), ());
+    assert_eq!(ix.data, vec![0]);
+}

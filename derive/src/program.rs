@@ -8,8 +8,9 @@ use syn::{
 };
 
 /// `#[instruction(0)]` on `fn make(ctx: Ctx<Make, MakeData>) -> Result<..>`:
-/// the handler as written, and beside it a module of the same name with its
-/// discriminator, its builder for clients, and its call for other programs.
+/// the handler as written, and beside it a type of the same name implementing
+/// `Instruction` and `Vouches`, with its discriminator, its builder for clients,
+/// and its call for other programs.
 pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
     let discriminator = syn::parse::Parser::parse2(crate::account::parse_discriminator, args)?;
     let (accounts, data) = context_types(&handler)?;
@@ -22,7 +23,7 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
     let doc =
         format!(" The `{raw_name}` instruction: its discriminator, and how to build or call it.");
     let program = quote!(crate::__Program);
-    let vouches = crate::vouch::expand(&handler);
+    let vouches = crate::vouch::expand(&handler, name);
 
     Ok(quote! {
         // Inlined into the dispatch: each instruction's code runs in one
@@ -33,17 +34,24 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
 
         #[doc = #doc]
         #(#cfgs)*
-        #vis mod #name {
-            use super::*;
+        #[allow(non_camel_case_types)]
+        #vis enum #name {}
 
+        #(#cfgs)*
+        #vouches
+
+        #(#cfgs)*
+        impl ::quasar_lang::context::Instruction for #name {
+            type Accounts = #accounts;
+            type Data = #data;
+            const NAME: &'static str = #raw_name;
+            const DISCRIMINATOR: &'static [u8] = &[#(#discriminator),*];
+        }
+
+        #(#cfgs)*
+        impl #name {
             /// This instruction's discriminator.
             pub const DISCRIMINATOR: [u8; #width] = [#(#discriminator),*];
-
-            #vouches
-
-            /// Its accounts' fields, for `#[program]` to check.
-            pub const FIELDS: &[::quasar_lang::field::FieldInfo] =
-                <#accounts as ::quasar_lang::context::Accounts<#data>>::FIELDS;
 
             /// Calls it from another program, with the accounts in the order
             /// its accounts struct declares them.
@@ -52,44 +60,20 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
                 accounts: [::quasar_lang::cpi::CpiAccount<'a>; N],
                 data: #data,
             ) -> ::quasar_lang::cpi::Cpi<'a, #program, N, #size> {
-                let data = ::quasar_lang::data::encode(&DISCRIMINATOR, &data);
+                let data = ::quasar_lang::data::encode(&Self::DISCRIMINATOR, &data);
                 ::quasar_lang::cpi::Cpi::new(program, accounts, data)
             }
+        }
 
-            ::quasar_lang::host_only! {
+        ::quasar_lang::host_only! {
+            #(#cfgs)*
+            impl #name {
                 /// The instruction, for a client or a test.
                 pub fn instruction(
                     accounts: <#accounts as ::quasar_lang::client::ClientAccounts>::Keys,
                     data: #data,
                 ) -> ::quasar_lang::client::Instruction {
-                    let bytes: [u8; #size] = ::quasar_lang::data::encode(&DISCRIMINATOR, &data);
-                    ::quasar_lang::client::Instruction {
-                        program_id: crate::ID,
-                        accounts: <#accounts as ::quasar_lang::client::ClientAccounts>::metas(accounts, crate::ID),
-                        data: ::quasar_lang::client::Vec::from(bytes),
-                    }
-                }
-
-                /// This instruction's IDL entry.
-                pub fn idl() -> ::quasar_lang::client::IdlInstruction {
-                    ::quasar_lang::client::IdlInstruction {
-                        name: #raw_name,
-                        discriminator: &DISCRIMINATOR,
-                        accounts: <#accounts as ::quasar_lang::client::ClientAccounts>::idl_accounts(),
-                        args: ::quasar_lang::client::Vec::from(
-                            <#data as ::quasar_lang::data::InstructionData>::IDL,
-                        ),
-                    }
-                }
-
-                /// The checks loading its accounts leaves to its calls.
-                pub fn elided() -> ::quasar_lang::client::Vec<::quasar_lang::client::String> {
-                    <#accounts>::elided::<Vouched>()
-                }
-
-                /// Account and event kinds referenced by this instruction.
-                pub fn idl_kinds() -> ::quasar_lang::client::Vec<::quasar_lang::client::IdlKind> {
-                    <#accounts as ::quasar_lang::client::ClientAccounts>::idl_kinds()
+                    ::quasar_lang::client::instruction::<Self>(crate::ID, accounts, &data)
                 }
             }
         }
@@ -200,7 +184,6 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
         ));
     };
     let disc_width = first_disc.len();
-    let names: Vec<String> = handlers.iter().map(|(h, _)| h.unraw().to_string()).collect();
     let cfgs: Vec<&[&Attribute]> = handlers.iter().map(|(_, cfgs)| cfgs.as_slice()).collect();
     let handlers: Vec<TokenStream> =
         handlers.iter().map(|(handler, _)| quote!(#name::#handler)).collect();
@@ -221,55 +204,37 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
         const _: () = ::quasar_lang::account::one_width(&[
             #(
                 #(#cfgs)*
-                #handlers::FIELDS,
+                <#handlers as ::quasar_lang::context::Instruction>::FIELDS,
             )*
         ]);
 
         ::quasar_lang::host_only! {
             /// This program's interface, from the constants it dispatches on.
             pub fn idl() -> ::quasar_lang::client::Idl {
-                let mut kinds = ::quasar_lang::client::Vec::new();
-                for kind in [
-                    #(
-                        #(#cfgs)*
-                        #handlers::idl_kinds(),
-                    )*
-                ].into_iter().flatten() {
-                    if !kinds.contains(&kind) {
-                        kinds.push(kind);
-                    }
-                }
-                ::quasar_lang::client::Idl {
-                    address: crate::ID,
-                    name: #prog_name,
-                    instructions: ::quasar_lang::client::Vec::from([
+                ::quasar_lang::client::Idl::new(
+                    crate::ID,
+                    #prog_name,
+                    [
                         #(
                             #(#cfgs)*
-                            #handlers::idl(),
+                            ::quasar_lang::client::idl_entry::<#handlers>(),
                         )*
-                    ]),
-                    kinds,
-                }
+                    ],
+                )
             }
             #[test]
             fn __quasar_emit_idl() {
-                extern crate std;
-                std::println!("__QUASAR_IDL_JSON_BEGIN__\n{}__QUASAR_IDL_JSON_END__", idl().to_json());
+                ::quasar_lang::client::emit_idl(&idl());
             }
             /// Each check an instruction leaves to a call it always makes,
             /// one per line: `instruction.account: check`.
             pub fn elisions() -> ::quasar_lang::client::String {
-                let mut lines = ::quasar_lang::client::String::new();
-                #(
-                    #(#cfgs)*
-                    for elided in #handlers::elided() {
-                        lines.push_str(#names);
-                        lines.push('.');
-                        lines.push_str(&elided);
-                        lines.push('\n');
-                    }
-                )*
-                lines
+                ::quasar_lang::client::elisions([
+                    #(
+                        #(#cfgs)*
+                        ::quasar_lang::client::elided_entry::<#handlers>(),
+                    )*
+                ])
             }
         }
 
@@ -278,27 +243,25 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
         // declared by programs nobody calls.
         #[allow(unexpected_cfgs)]
         const _: () = {
-            #[cfg(not(feature = "no-entrypoint"))]
-            fn dispatch(
-                discriminator: [u8; #disc_width],
-                #data: &[u8],
-                #cursor: ::quasar_lang::input::Cursor,
-            ) -> ::quasar_lang::Result {
-                match discriminator {
-                    #(
-                        #(#cfgs)*
-                        #handlers::DISCRIMINATOR => ::quasar_lang::context::run::<_, _, _, #handlers::Vouched>(#cursor, #data, #handlers),
-                    )*
-                    _ => ::core::result::Result::Err(::quasar_lang::ProgramError::InvalidInstructionData),
-                }
-            }
-
             ::quasar_lang::export_entrypoint! {
                 /// # Safety
                 /// Called only by the runtime, with its serialized input and, in r2,
                 /// the instruction data.
                 #[cfg(not(feature = "no-entrypoint"))]
                 pub unsafe extern "C" fn entrypoint(input: *mut u8, data: *const u8) -> u64 {
+                    fn dispatch(
+                        discriminator: [u8; #disc_width],
+                        #data: &[u8],
+                        #cursor: ::quasar_lang::input::Cursor,
+                    ) -> ::quasar_lang::Result {
+                        match discriminator {
+                            #(
+                                #(#cfgs)*
+                                #handlers::DISCRIMINATOR => ::quasar_lang::context::run::<#handlers, _>(#cursor, #data, #handlers),
+                            )*
+                            _ => ::core::result::Result::Err(::quasar_lang::ProgramError::InvalidInstructionData),
+                        }
+                    }
                     // SAFETY: forwarded from this function's contract.
                     unsafe { ::quasar_lang::context::entrypoint(input, data, &crate::ID, dispatch) }
                 }

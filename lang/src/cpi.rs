@@ -128,7 +128,7 @@ pub struct Call {
 /// The calls a handler always makes, by the field they take: one per path
 /// through the handler. Implemented by `#[instruction(n)]`, which reads it.
 pub trait Vouches {
-    const VOUCHES: &'static [(&'static str, &'static [Call])];
+    const VOUCHES: &'static [(&'static str, &'static [Call])] = &[];
 }
 
 /// `ENFORCES` for a type without one of its own.
@@ -160,9 +160,7 @@ pub const fn key(keys: &[(&str, Check)], key: &str) -> Option<Check> {
 /// No call is made: every check runs.
 pub struct Nothing;
 
-impl Vouches for Nothing {
-    const VOUCHES: &'static [(&'static str, &'static [Call])] = &[];
-}
+impl Vouches for Nothing {}
 
 /// Whether the handler's calls make `check` of `field`, on every path. A
 /// check that relates two accounts is about the field `of`, and counts only

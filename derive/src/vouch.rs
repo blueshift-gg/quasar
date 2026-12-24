@@ -49,19 +49,9 @@ struct Vouch {
     arguments: Vec<String>,
 }
 
-/// `struct Vouched` and its `Vouches`, for the handler's module.
-pub fn expand(handler: &ItemFn) -> TokenStream {
+/// `impl Vouches for #target`, in the handler's module.
+pub fn expand(handler: &ItemFn, target: &Ident) -> TokenStream {
     let paths = paths(handler);
-    let mut sources: Vec<Source> = Vec::new();
-    for vouch in paths.iter().flatten() {
-        if !sources.contains(&vouch.source) {
-            sources.push(vouch.source.clone());
-        }
-    }
-    let enforces = |source: &Source| {
-        let index = sources.iter().position(|known| known == source).expect("collected");
-        format_ident!("__ENFORCES_{index}")
-    };
     // A field counts when a call vouches for it on every path.
     let fields: Vec<&String> = match paths.first() {
         Some(first) => {
@@ -73,6 +63,24 @@ pub fn expand(handler: &ItemFn) -> TokenStream {
                 .collect()
         }
         None => Vec::new(),
+    };
+    if fields.is_empty() {
+        return quote! {
+            impl ::quasar_lang::cpi::Vouches for #target {}
+        };
+    }
+    let mut sources: Vec<Source> = Vec::new();
+    for field in &fields {
+        for path in &paths {
+            let vouch = path.iter().find(|vouch| vouch.field == **field).expect("filtered");
+            if !sources.contains(&vouch.source) {
+                sources.push(vouch.source.clone());
+            }
+        }
+    }
+    let enforces = |source: &Source| {
+        let index = sources.iter().position(|known| known == source).expect("collected");
+        format_ident!("__ENFORCES_{index}")
     };
     let entries = fields.iter().map(|field| {
         let alternatives = paths.iter().map(|path| {
@@ -128,14 +136,11 @@ pub fn expand(handler: &ItemFn) -> TokenStream {
         }
     });
     quote! {
-        #(#consts)*
-
-        /// What the handler's calls check, so the accounts' loads need not.
-        pub struct Vouched;
-
-        impl ::quasar_lang::cpi::Vouches for Vouched {
-            const VOUCHES: &'static [(&'static str, &'static [::quasar_lang::cpi::Call])] =
-                &[#(#entries),*];
+        impl ::quasar_lang::cpi::Vouches for #target {
+            const VOUCHES: &'static [(&'static str, &'static [::quasar_lang::cpi::Call])] = {
+                #(#consts)*
+                &[#(#entries),*]
+            };
         }
     }
 }
@@ -418,20 +423,21 @@ fn source(path: &Path) -> Option<Source> {
         ty.segments.pop_punct();
         return Some(Source::Accounts(relative(&ty, false)));
     }
+    if function == "cpi" {
+        return None;
+    }
     module.iter().all(|ident| lowercase(ident)).then(|| Source::Function(relative(&plain, true)))
 }
 
-/// `path` as the handler writes it, from the module beside the handler: one
-/// level down. A lone name is imported from that module, which sees the
-/// handler's.
+/// `path` as the handler writes it, from the `Vouches` impl in the same
+/// module. A lone name is imported from `self` so `use` finds module-local
+/// bindings instead of the extern prelude.
 fn relative(path: &Path, import: bool) -> String {
     let written = quote!(#path).to_string();
     let first = path.segments.first().map(|segment| segment.ident.to_string());
     match first.as_deref() {
         _ if path.leading_colon.is_some() => written,
-        Some("crate") => written,
-        Some("self") => written.replacen("self", "super", 1),
-        Some("super") => format!("super :: {written}"),
+        Some("crate" | "self" | "super") => written,
         _ if import && path.segments.len() == 1 => format!("self :: {written}"),
         _ => written,
     }
@@ -564,7 +570,7 @@ mod tests {
             ),
             [["p", "a"]]
         );
-        assert_eq!(body("x::go::cpi(p, X::cpi_accounts(a, b), ()).invoke()"), [["p", "a", "b"]]);
+        assert_eq!(body("x::go::cpi(p, X::cpi_accounts(a, b), ()).invoke()"), [["a", "b"]]);
     }
 
     #[test]

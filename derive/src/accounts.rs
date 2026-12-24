@@ -254,7 +254,7 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
         .then(|| rent_source(names.iter().map(|name| quote!(&self.#name)).collect()));
     let named = by_name.then(|| named(&names));
     let cpi = cpi_accounts(name, &client, &enforces);
-    let client = client_impl(name, &client);
+    let client = client_impl(name, &client, &remarks);
 
     Ok(quote! {
         const _: () = {
@@ -308,20 +308,6 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
         }
 
         #client
-
-        ::quasar_lang::host_only! {
-            impl #name {
-                /// The checks the calls in `__Vouches` make, which loading
-                /// these accounts for that handler leaves out.
-                pub fn elided<__Vouches: ::quasar_lang::cpi::Vouches>()
-                    -> ::quasar_lang::client::Vec<::quasar_lang::client::String>
-                {
-                    let mut elided = ::quasar_lang::client::Vec::new();
-                    #(#remarks)*
-                    elided
-                }
-            }
-        }
     })
 }
 
@@ -980,7 +966,11 @@ fn last_named(tokens: TokenStream, names: &[&Ident]) -> Option<usize> {
 
 /// Account metas and the IDL, on the host. A field `init` creates without
 /// seeds signs for its own creation.
-fn client_impl(name: &Ident, fields: &[(&Ident, TokenStream, bool)]) -> TokenStream {
+fn client_impl(
+    name: &Ident,
+    fields: &[(&Ident, TokenStream, bool)],
+    remarks: &[TokenStream],
+) -> TokenStream {
     let program = Ident::new("program", Span::mixed_site());
     let metas = Ident::new("metas", Span::mixed_site());
     let keys = fields.iter().map(|(_, ty, _)| quote!(<#ty as ::quasar_lang::field::Field>::Key));
@@ -1021,6 +1011,14 @@ fn client_impl(name: &Ident, fields: &[(&Ident, TokenStream, bool)]) -> TokenStr
 
                 fn idl_kinds() -> ::quasar_lang::client::Vec<::quasar_lang::client::IdlKind> {
                     [#(#kinds),*].into_iter().flatten().collect()
+                }
+
+                fn elided<__Vouches: ::quasar_lang::cpi::Vouches>()
+                    -> ::quasar_lang::client::Vec<::quasar_lang::client::String>
+                {
+                    let mut elided = ::quasar_lang::client::Vec::new();
+                    #(#remarks)*
+                    elided
                 }
             }
         }
