@@ -15,11 +15,7 @@ pub fn run(action: Option<ConfigAction>) -> CliResult {
         // No subcommand: interactive menu
         None => run_interactive(&mut config)?,
         Some(ConfigAction::Get { key }) => {
-            let val = get_value(&config, &key);
-            match val {
-                Some(v) => println!("{v}"),
-                None => return Err(unknown_key(&key)),
-            }
+            println!("{}", get_value(&config, &key).ok_or_else(|| unknown_key(&key))?);
         }
         Some(ConfigAction::Set { key, value }) => {
             if let Err(valid) = validate_value(&key, &value) {
@@ -39,9 +35,7 @@ pub fn run(action: Option<ConfigAction>) -> CliResult {
             let was_animated = config.ui.animation;
             config = GlobalConfig::default();
             // Preserve animation=false once it's been shown
-            if !was_animated {
-                config.ui.animation = false;
-            }
+            config.ui.animation = was_animated;
             config.save()?;
             println!("  {}", style::success("config reset to defaults"));
             println!();
@@ -60,23 +54,21 @@ fn unknown_key(key: &str) -> CliError {
     ))
 }
 
+fn or_not_set(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or("(not set)")
+}
+
 fn print_all(config: &GlobalConfig) {
     let path = GlobalConfig::path();
     println!("  {}", style::dim(&format!("config: {}", path.display())));
     println!();
     println!("  [defaults]");
-    println!("    toolchain  = {}", config.defaults.toolchain.as_deref().unwrap_or("(not set)"));
-    println!(
-        "    test_language    = {}",
-        config.defaults.test_language.as_deref().unwrap_or("(not set)")
-    );
-    println!(
-        "    rust_framework  = {}",
-        config.defaults.rust_framework.as_deref().unwrap_or("(not set)")
-    );
-    println!("    ts_sdk          = {}", config.defaults.ts_sdk.as_deref().unwrap_or("(not set)"));
-    println!("    template   = {}", config.defaults.template.as_deref().unwrap_or("(not set)"));
-    println!("    git        = {}", config.defaults.git.as_deref().unwrap_or("(not set)"));
+    println!("    toolchain  = {}", or_not_set(&config.defaults.toolchain));
+    println!("    test_language    = {}", or_not_set(&config.defaults.test_language));
+    println!("    rust_framework  = {}", or_not_set(&config.defaults.rust_framework));
+    println!("    ts_sdk          = {}", or_not_set(&config.defaults.ts_sdk));
+    println!("    template   = {}", or_not_set(&config.defaults.template));
+    println!("    git        = {}", or_not_set(&config.defaults.git));
     println!();
     println!("  [ui]");
     println!("    animation  = {}", config.ui.animation);
@@ -86,47 +78,40 @@ fn print_all(config: &GlobalConfig) {
 struct ConfigItem {
     key: &'static str,
     label: &'static str,
-    kind: ConfigKind,
+    options: &'static [&'static str],
 }
 
-enum ConfigKind {
-    Bool,
-    Choice(&'static [&'static str]),
-}
+const BOOL: &[&str] = &["true", "false"];
 
 const ITEMS: &[ConfigItem] = &[
     ConfigItem {
         key: "defaults.toolchain",
         label: "Default toolchain",
-        kind: ConfigKind::Choice(&["solana", "upstream"]),
+        options: &["solana", "upstream"],
     },
     ConfigItem {
         key: "defaults.test_language",
         label: "Default test language",
-        kind: ConfigKind::Choice(&["none", "rust", "typescript"]),
+        options: &["none", "rust", "typescript"],
     },
     ConfigItem {
         key: "defaults.rust_framework",
         label: "Rust test framework",
-        kind: ConfigKind::Choice(&["mollusk"]),
+        options: &["mollusk"],
     },
-    ConfigItem {
-        key: "defaults.ts_sdk",
-        label: "TypeScript SDK",
-        kind: ConfigKind::Choice(&["kit", "web3.js"]),
-    },
+    ConfigItem { key: "defaults.ts_sdk", label: "TypeScript SDK", options: &["kit", "web3.js"] },
     ConfigItem {
         key: "defaults.template",
         label: "Default template",
-        kind: ConfigKind::Choice(&["minimal", "full"]),
+        options: &["minimal", "full"],
     },
     ConfigItem {
         key: "defaults.git",
         label: "Default git setup",
-        kind: ConfigKind::Choice(&["commit", "init", "skip"]),
+        options: &["commit", "init", "skip"],
     },
-    ConfigItem { key: "ui.animation", label: "Show init animation", kind: ConfigKind::Bool },
-    ConfigItem { key: "ui.color", label: "Colored output", kind: ConfigKind::Bool },
+    ConfigItem { key: "ui.animation", label: "Show init animation", options: BOOL },
+    ConfigItem { key: "ui.color", label: "Colored output", options: BOOL },
 ];
 
 fn run_interactive(config: &mut GlobalConfig) -> CliResult {
@@ -162,12 +147,7 @@ fn run_interactive(config: &mut GlobalConfig) -> CliResult {
         }
 
         let item = &ITEMS[idx];
-        let changed = match &item.kind {
-            ConfigKind::Bool => toggle_bool(config, item, &theme),
-            ConfigKind::Choice(options) => pick_choice(config, item, options, &theme),
-        };
-
-        if changed {
+        if pick_choice(config, item, &theme) {
             config.save()?;
             println!("  {}", style::success(&format!("{} saved", item.key)));
         }
@@ -176,47 +156,19 @@ fn run_interactive(config: &mut GlobalConfig) -> CliResult {
     Ok(())
 }
 
-fn toggle_bool(config: &mut GlobalConfig, item: &ConfigItem, theme: &ColorfulTheme) -> bool {
+fn pick_choice(config: &mut GlobalConfig, item: &ConfigItem, theme: &ColorfulTheme) -> bool {
     let current = get_value(config, item.key).unwrap_or_default();
-    let current_bool = current == "true";
-    let options = ["true", "false"];
-    let default = if current_bool { 0 } else { 1 };
+    let default = item.options.iter().position(|&o| o == current).unwrap_or(0);
 
     let sel = Select::with_theme(theme)
         .with_prompt(format!("  {}", item.label))
-        .items(&options)
+        .items(item.options)
         .default(default)
         .interact_opt()
         .unwrap_or(None);
 
     if let Some(idx) = sel {
-        let new_val = options[idx];
-        if new_val != current {
-            set_value(config, item.key, new_val);
-            return true;
-        }
-    }
-    false
-}
-
-fn pick_choice(
-    config: &mut GlobalConfig,
-    item: &ConfigItem,
-    options: &[&str],
-    theme: &ColorfulTheme,
-) -> bool {
-    let current = get_value(config, item.key).unwrap_or_default();
-    let default = options.iter().position(|&o| o == current).unwrap_or(0);
-
-    let sel = Select::with_theme(theme)
-        .with_prompt(format!("  {}", item.label))
-        .items(options)
-        .default(default)
-        .interact_opt()
-        .unwrap_or(None);
-
-    if let Some(idx) = sel {
-        let new_val = options[idx];
+        let new_val = item.options[idx];
         if new_val != current {
             set_value(config, item.key, new_val);
             return true;
@@ -226,27 +178,18 @@ fn pick_choice(
 }
 
 fn get_value(config: &GlobalConfig, key: &str) -> Option<String> {
-    match key {
-        "defaults.toolchain" => {
-            Some(config.defaults.toolchain.as_deref().unwrap_or("(not set)").to_string())
-        }
-        "defaults.test_language" => {
-            Some(config.defaults.test_language.as_deref().unwrap_or("(not set)").to_string())
-        }
-        "defaults.rust_framework" => {
-            Some(config.defaults.rust_framework.as_deref().unwrap_or("(not set)").to_string())
-        }
-        "defaults.ts_sdk" => {
-            Some(config.defaults.ts_sdk.as_deref().unwrap_or("(not set)").to_string())
-        }
-        "defaults.template" => {
-            Some(config.defaults.template.as_deref().unwrap_or("(not set)").to_string())
-        }
-        "defaults.git" => Some(config.defaults.git.as_deref().unwrap_or("(not set)").to_string()),
-        "ui.animation" => Some(config.ui.animation.to_string()),
-        "ui.color" => Some(config.ui.color.to_string()),
-        _ => None,
-    }
+    let value = match key {
+        "defaults.toolchain" => &config.defaults.toolchain,
+        "defaults.test_language" => &config.defaults.test_language,
+        "defaults.rust_framework" => &config.defaults.rust_framework,
+        "defaults.ts_sdk" => &config.defaults.ts_sdk,
+        "defaults.template" => &config.defaults.template,
+        "defaults.git" => &config.defaults.git,
+        "ui.animation" => return Some(config.ui.animation.to_string()),
+        "ui.color" => return Some(config.ui.color.to_string()),
+        _ => return None,
+    };
+    Some(or_not_set(value).to_string())
 }
 
 fn set_value(config: &mut GlobalConfig, key: &str, value: &str) -> bool {
@@ -266,58 +209,26 @@ fn set_value(config: &mut GlobalConfig, key: &str, value: &str) -> bool {
 
 /// Returns Ok(()) if valid, Err(valid_options_string) if not.
 fn validate_value(key: &str, value: &str) -> Result<(), &'static str> {
-    match key {
-        "defaults.toolchain" => {
-            if matches!(value, "solana" | "upstream" | "none" | "null" | "") {
-                Ok(())
-            } else {
-                Err("solana, upstream")
-            }
-        }
+    let unset = some_or_none(value).is_none();
+    let (accepted, valid) = match key {
+        "defaults.toolchain" => (matches!(value, "solana" | "upstream"), "solana, upstream"),
         "defaults.test_language" => {
-            if matches!(value, "none" | "rust" | "typescript" | "null" | "") {
-                Ok(())
-            } else {
-                Err("none, rust, typescript")
-            }
+            (matches!(value, "rust" | "typescript"), "none, rust, typescript")
         }
-        "defaults.rust_framework" => {
-            if matches!(value, "quasar-svm" | "mollusk" | "none" | "null" | "") {
-                Ok(())
-            } else {
-                Err("mollusk")
-            }
-        }
-        "defaults.ts_sdk" => {
-            if matches!(value, "kit" | "web3.js" | "none" | "null" | "") {
-                Ok(())
-            } else {
-                Err("kit, web3.js")
-            }
-        }
-        "defaults.template" => {
-            if matches!(value, "minimal" | "full" | "none" | "null" | "") {
-                Ok(())
-            } else {
-                Err("minimal, full")
-            }
-        }
-        "defaults.git" => {
-            if matches!(value, "commit" | "init" | "skip" | "none" | "null" | "") {
-                Ok(())
-            } else {
-                Err("commit, init, skip")
-            }
-        }
+        "defaults.rust_framework" => (matches!(value, "quasar-svm" | "mollusk"), "mollusk"),
+        "defaults.ts_sdk" => (matches!(value, "kit" | "web3.js"), "kit, web3.js"),
+        "defaults.template" => (matches!(value, "minimal" | "full"), "minimal, full"),
+        "defaults.git" => (matches!(value, "commit" | "init" | "skip"), "commit, init, skip"),
         "ui.animation" | "ui.color" => {
-            if matches!(value, "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off") {
+            return if parse_bool(value) || matches!(value, "false" | "0" | "no" | "off") {
                 Ok(())
             } else {
                 Err("true, false")
-            }
+            };
         }
-        _ => Ok(()), // unknown keys are handled elsewhere
-    }
+        _ => return Ok(()), // unknown keys are handled elsewhere
+    };
+    if accepted || unset { Ok(()) } else { Err(valid) }
 }
 
 fn some_or_none(s: &str) -> Option<String> {

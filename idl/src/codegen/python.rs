@@ -1,6 +1,9 @@
 use {
-    super::model::{ProgramModel, python_field_path},
-    crate::types::{Idl, IdlArg, IdlCodec, IdlPdaSeed, IdlResolver, IdlType, IdlTypeDef},
+    super::model::{
+        ProgramModel, account_field_seed_inputs, account_field_type, arg_prefix_bytes,
+        dynamic_payload_type, is_direct_dynamic, is_optional_dynamic, python_field_path,
+    },
+    crate::types::{Idl, IdlCodec, IdlPdaSeed, IdlResolver, IdlType, IdlTypeDef},
     quasar_schema::{camel_to_snake, snake_to_pascal, to_screaming_snake},
     std::fmt::Write,
 };
@@ -135,11 +138,9 @@ pub fn generate_python_client(idl: &Idl) -> String {
         // Account fields
         let mut has_any_fields = false;
         for acc in &ix.accounts {
-            if matches!(acc.resolver, IdlResolver::Const { .. }) {
-                continue; // Known addresses are auto-filled
-            }
-            if matches!(acc.resolver, IdlResolver::Pda { .. }) {
-                continue; // PDAs are derived
+            // Known addresses are auto-filled and PDAs are derived.
+            if matches!(acc.resolver, IdlResolver::Const { .. } | IdlResolver::Pda { .. }) {
+                continue;
             }
             writeln!(out, "    {}: Pubkey", camel_to_snake(&acc.name)).unwrap();
             has_any_fields = true;
@@ -240,30 +241,15 @@ pub fn generate_python_client(idl: &Idl) -> String {
         // Compact wire format:
         //   [disc][fixed fields][all dynamic prefixes][all dynamic data]
         let const_name = to_screaming_snake(&ix.name);
-        let has_dyn = ix.args.iter().any(is_direct_dynamic);
         if ix.args.is_empty() {
             writeln!(out, "    data = {const_name}_DISCRIMINATOR").unwrap();
-        } else if !has_dyn {
-            // Fixed-only path: simple inline serialisation.
-            writeln!(out, "    data = bytearray({const_name}_DISCRIMINATOR)").unwrap();
-            for arg in &ix.args {
-                out.push_str(&serialize_field_expr(
-                    &camel_to_snake(&arg.name),
-                    &arg.ty,
-                    arg.codec.as_ref(),
-                    &idl.types,
-                ));
-            }
-            out.push_str("    data = bytes(data)\n");
         } else {
-            // Compact 3-phase encoding.
-            let fixed_args: Vec<_> = ix.args.iter().filter(|a| !is_direct_dynamic(a)).collect();
             let dyn_args: Vec<_> = ix.args.iter().filter(|a| is_direct_dynamic(a)).collect();
 
             writeln!(out, "    data = bytearray({const_name}_DISCRIMINATOR)").unwrap();
 
             // Phase 1: fixed fields
-            for arg in &fixed_args {
+            for arg in ix.args.iter().filter(|a| !is_direct_dynamic(a)) {
                 out.push_str(&serialize_field_expr(
                     &camel_to_snake(&arg.name),
                     &arg.ty,
@@ -275,9 +261,7 @@ pub fn generate_python_client(idl: &Idl) -> String {
             // Pre-encode dynamic bytes and group all length prefixes.
             for arg in &dyn_args {
                 let name = camel_to_snake(&arg.name);
-                let prefix_bytes =
-                    arg.codec.as_ref().map_or(2, quasar_idl_schema::IdlCodec::prefix_bytes);
-                let (fmt, _sz) = prefix_fmt(prefix_bytes);
+                let (fmt, _sz) = prefix_fmt(arg_prefix_bytes(arg));
                 if is_optional_dynamic(&arg.ty) {
                     writeln!(out, "    data.append(0 if input.{name} is None else 1)",).unwrap();
                     continue;
@@ -299,9 +283,7 @@ pub fn generate_python_client(idl: &Idl) -> String {
             // Phase 3: tail data
             for arg in &dyn_args {
                 let name = camel_to_snake(&arg.name);
-                let prefix_bytes =
-                    arg.codec.as_ref().map_or(2, quasar_idl_schema::IdlCodec::prefix_bytes);
-                let (fmt, _sz) = prefix_fmt(prefix_bytes);
+                let (fmt, _sz) = prefix_fmt(arg_prefix_bytes(arg));
                 let payload_ty = dynamic_payload_type(&arg.ty).expect("dynamic arg payload");
                 let optional = is_optional_dynamic(&arg.ty);
                 if optional {
@@ -355,22 +337,13 @@ pub fn generate_python_client(idl: &Idl) -> String {
                 disc_len = ev.discriminator.len(),
             )
             .unwrap();
-            if let Some(td) = type_def {
-                if td.fields.is_empty() {
-                    writeln!(out, "        return (\"{}\", None)", ev.name).unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "        return (\"{}\", {}.decode(data[{}:]))",
-                        ev.name,
-                        ev.name,
-                        ev.discriminator.len()
-                    )
-                    .unwrap();
+            let data = match type_def {
+                Some(td) if !td.fields.is_empty() => {
+                    format!("{}.decode(data[{}:])", ev.name, ev.discriminator.len())
                 }
-            } else {
-                writeln!(out, "        return (\"{}\", None)", ev.name).unwrap();
-            }
+                _ => "None".to_string(),
+            };
+            writeln!(out, "        return (\"{}\", {data})", ev.name).unwrap();
         }
         out.push_str("    return None\n\n");
     }
@@ -424,26 +397,6 @@ fn python_type(ty: &IdlType) -> String {
     }
 }
 
-/// Returns `true` if the arg is a top-level dynamic type (string with codec or
-/// Vec with codec). These require compact 3-phase encoding at the instruction
-/// level.
-fn is_direct_dynamic(arg: &IdlArg) -> bool {
-    arg.codec.is_some() && dynamic_payload_type(&arg.ty).is_some()
-}
-
-fn dynamic_payload_type(ty: &IdlType) -> Option<&IdlType> {
-    match ty {
-        IdlType::Primitive(p) if p == "string" => Some(ty),
-        IdlType::Vec { .. } => Some(ty),
-        IdlType::Option { option } => dynamic_payload_type(option),
-        _ => None,
-    }
-}
-
-fn is_optional_dynamic(ty: &IdlType) -> bool {
-    matches!(ty, IdlType::Option { option } if dynamic_payload_type(option).is_some())
-}
-
 fn python_vec_item_expr(item: &IdlType, source: &str) -> String {
     match item {
         IdlType::Primitive(p) if p == "pubkey" => format!("bytes({source})"),
@@ -452,6 +405,20 @@ fn python_vec_item_expr(item: &IdlType, source: &str) -> String {
             format!("struct.pack(\"<{f}\", {source})")
         }
         _ => source.to_string(),
+    }
+}
+
+fn python_vec_item_decode(item: &IdlType) -> String {
+    match item {
+        IdlType::Primitive(p) if p == "pubkey" => {
+            "Pubkey.from_bytes(data[offset:offset + 32]); offset += 32".to_string()
+        }
+        IdlType::Primitive(p) => {
+            let f = struct_format(p);
+            let item_sz = primitive_size(p);
+            format!("struct.unpack_from(\"<{f}\", data, offset)[0]; offset += {item_sz}")
+        }
+        _ => "data[offset:offset + 1]; offset += 1".to_string(),
     }
 }
 
@@ -478,14 +445,7 @@ fn serialize_field_expr(
         && let Some(c) = codec
     {
         let (fmt, _sz) = prefix_fmt(c.prefix_bytes());
-        let item_ser = match &**vec {
-            IdlType::Primitive(p) if p == "pubkey" => "bytes(item)".to_string(),
-            IdlType::Primitive(p) => {
-                let f = struct_format(p);
-                format!("struct.pack(\"<{f}\", item)")
-            }
-            _ => "item".to_string(),
-        };
+        let item_ser = python_vec_item_expr(vec, "item");
         return format!(
             "    data += struct.pack(\"<{fmt}\", len(input.{name}))\n    for item in \
                  input.{name}:\n        data += {item_ser}\n",
@@ -494,23 +454,16 @@ fn serialize_field_expr(
 
     match ty {
         IdlType::Primitive(p) => match p.as_str() {
-            "bool" => format!("    data += struct.pack(\"<?\", input.{name})\n"),
-            "u8" => format!("    data += struct.pack(\"<B\", input.{name})\n"),
-            "i8" => format!("    data += struct.pack(\"<b\", input.{name})\n"),
-            "u16" => format!("    data += struct.pack(\"<H\", input.{name})\n"),
-            "i16" => format!("    data += struct.pack(\"<h\", input.{name})\n"),
-            "u32" => format!("    data += struct.pack(\"<I\", input.{name})\n"),
-            "i32" => format!("    data += struct.pack(\"<i\", input.{name})\n"),
-            "u64" => format!("    data += struct.pack(\"<Q\", input.{name})\n"),
-            "i64" => format!("    data += struct.pack(\"<q\", input.{name})\n"),
+            "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "f32"
+            | "f64" => {
+                format!("    data += struct.pack(\"<{}\", input.{name})\n", struct_format(p))
+            }
             "u128" => {
                 format!("    data += input.{name}.to_bytes(16, byteorder=\"little\")\n",)
             }
             "i128" => format!(
                 "    data += input.{name}.to_bytes(16, byteorder=\"little\", signed=True)\n",
             ),
-            "f32" => format!("    data += struct.pack(\"<f\", input.{name})\n"),
-            "f64" => format!("    data += struct.pack(\"<d\", input.{name})\n"),
             "pubkey" => format!("    data += bytes(input.{name})\n"),
             "string" => {
                 // Plain string without codec uses a Borsh-style u32 prefix.
@@ -532,14 +485,7 @@ fn serialize_field_expr(
         }
         IdlType::Vec { vec } => {
             // Vec without codec uses a Borsh-style u32 prefix.
-            let item_ser = match &**vec {
-                IdlType::Primitive(p) if p == "pubkey" => "bytes(item)".to_string(),
-                IdlType::Primitive(p) => {
-                    let f = struct_format(p);
-                    format!("struct.pack(\"<{f}\", item)")
-                }
-                _ => "item".to_string(),
-            };
+            let item_ser = python_vec_item_expr(vec, "item");
             format!(
                 "    data += struct.pack(\"<I\", len(input.{name}))\n    for item in \
                  input.{name}:\n        data += {item_ser}\n",
@@ -597,17 +543,7 @@ fn decode_field_expr(
         && let Some(c) = codec
     {
         let (fmt, sz) = prefix_fmt(c.prefix_bytes());
-        let item_decode = match &**vec {
-            IdlType::Primitive(p) if p == "pubkey" => {
-                "Pubkey.from_bytes(data[offset:offset + 32]); offset += 32".to_string()
-            }
-            IdlType::Primitive(p) => {
-                let f = struct_format(p);
-                let item_sz = primitive_size(p);
-                format!("struct.unpack_from(\"<{f}\", data, offset)[0]; offset += {item_sz}")
-            }
-            _ => "data[offset:offset + 1]; offset += 1".to_string(),
-        };
+        let item_decode = python_vec_item_decode(vec);
         return format!(
             "{pad}_count = struct.unpack_from(\"<{fmt}\", data, offset)[0]\n{pad}offset += \
                  {sz}\n{pad}{name} = []\n{pad}for _ in range(_count):\n{pad}    _item = \
@@ -617,13 +553,7 @@ fn decode_field_expr(
 
     match ty {
         IdlType::Primitive(p) => match p.as_str() {
-            "bool" => format!(
-                "{pad}{name} = struct.unpack_from(\"<?\", data, offset)[0]\n{pad}offset += 1\n",
-            ),
             "u8" => format!("{pad}{name} = data[offset]\n{pad}offset += 1\n",),
-            "i8" => format!(
-                "{pad}{name} = struct.unpack_from(\"<b\", data, offset)[0]\n{pad}offset += 1\n",
-            ),
             "pubkey" => format!(
                 "{pad}{name} = Pubkey.from_bytes(data[offset:offset + 32])\n{pad}offset += 32\n",
             ),
@@ -654,17 +584,7 @@ fn decode_field_expr(
         },
         IdlType::Vec { vec } => {
             // Vec without codec uses a Borsh-style u32 prefix.
-            let item_decode = match &**vec {
-                IdlType::Primitive(p) if p == "pubkey" => {
-                    "Pubkey.from_bytes(data[offset:offset + 32]); offset += 32".to_string()
-                }
-                IdlType::Primitive(p) => {
-                    let f = struct_format(p);
-                    let item_sz = primitive_size(p);
-                    format!("struct.unpack_from(\"<{f}\", data, offset)[0]; offset += {item_sz}")
-                }
-                _ => "data[offset:offset + 1]; offset += 1".to_string(),
-            };
+            let item_decode = python_vec_item_decode(vec);
             format!(
                 "{pad}_count = struct.unpack_from(\"<I\", data, offset)[0]\n{pad}offset += \
                  4\n{pad}{name} = []\n{pad}for _ in range(_count):\n{pad}    _item = \
@@ -757,55 +677,6 @@ fn py_bool(b: bool) -> &'static str {
     if b { "True" } else { "False" }
 }
 
-struct AccountFieldSeedInput {
-    path: String,
-    field: String,
-    ty: IdlType,
-}
-
-fn account_field_seed_inputs(
-    ix: &crate::types::IdlInstruction,
-    idl: &Idl,
-) -> Vec<AccountFieldSeedInput> {
-    let mut inputs = Vec::new();
-    for acc in &ix.accounts {
-        let IdlResolver::Pda { seeds, .. } = &acc.resolver else {
-            continue;
-        };
-        for seed in seeds {
-            let IdlPdaSeed::AccountField { path, account, field } = seed else {
-                continue;
-            };
-            if inputs
-                .iter()
-                .any(|input: &AccountFieldSeedInput| input.path == *path && input.field == *field)
-            {
-                continue;
-            }
-            if let Some(ty) = account_field_type(idl, account, field) {
-                inputs.push(AccountFieldSeedInput { path: path.clone(), field: field.clone(), ty });
-            }
-        }
-    }
-    inputs
-}
-
-fn account_field_type(idl: &Idl, account: &str, field: &str) -> Option<IdlType> {
-    let mut current_account = account.to_string();
-    let mut field_ty = None;
-
-    for segment in field.split('.') {
-        let type_def = idl.types.iter().find(|ty| ty.name == current_account)?;
-        let field_def = type_def.fields.iter().find(|f| f.name == segment)?;
-        field_ty = Some(field_def.ty.clone());
-        if let IdlType::Defined { defined } = &field_def.ty {
-            current_account = defined.name.clone();
-        }
-    }
-
-    field_ty
-}
-
 fn account_field_seed_input_name(path: &str, field: &str) -> String {
     format!(
         "{}_{}_seed",
@@ -819,14 +690,9 @@ fn python_pda_seed_expr(expr: &str, ty: Option<&IdlType>) -> String {
         Some(IdlType::Primitive(p)) => match p.as_str() {
             "pubkey" => format!("bytes({expr})"),
             "bool" => format!("bytes([1 if {expr} else 0])"),
-            "u8" => format!("struct.pack(\"<B\", {expr})"),
-            "i8" => format!("struct.pack(\"<b\", {expr})"),
-            "u16" => format!("struct.pack(\"<H\", {expr})"),
-            "i16" => format!("struct.pack(\"<h\", {expr})"),
-            "u32" => format!("struct.pack(\"<I\", {expr})"),
-            "i32" => format!("struct.pack(\"<i\", {expr})"),
-            "u64" => format!("struct.pack(\"<Q\", {expr})"),
-            "i64" => format!("struct.pack(\"<q\", {expr})"),
+            "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" => {
+                format!("struct.pack(\"<{}\", {expr})", struct_format(p))
+            }
             "u128" | "i128" => {
                 format!("int({expr}).to_bytes(16, \"little\", signed={})", p.starts_with('i'))
             }

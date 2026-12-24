@@ -10,10 +10,9 @@ use {
     sha2::{Digest, Sha256},
     std::{
         collections::HashSet,
-        fs::{self, File},
-        io::{self, copy},
+        fs,
         path::{Path, PathBuf},
-        process::Command,
+        process::{Command, Stdio},
     },
     toml::Value,
 };
@@ -30,7 +29,7 @@ pub struct ProfileCommand {
 
 pub fn run(command: ProfileCommand) {
     if let Some(program) = command.diff_program {
-        run_diff(program);
+        run_diff(&program);
         return;
     }
 
@@ -81,7 +80,7 @@ pub fn run(command: ProfileCommand) {
 
     let program_name = elf_path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
     let version = resolve_program_version(&elf_path, program_name);
-    let binary_size = fs::metadata(&elf_path).map_or(0, |m| m.len());
+    let binary_size = mmap.len() as u64;
     let profile_root = profile_web_root();
     let profiles_dir = profile_root.join("profiles");
     fs::create_dir_all(&profiles_dir).unwrap_or_else(|e| {
@@ -91,15 +90,10 @@ pub fn run(command: ProfileCommand) {
 
     let result = aggregate::profile(&mmap, &info, &resolver);
 
-    output::print_summary(&result, program_name, binary_size, expand);
+    output::print_summary(&result, program_name, expand);
 
-    let binary_hash = sha256_file(&elf_path).unwrap_or_else(|e| {
-        eprintln!("Error: failed to hash {}: {}", elf_path.display(), e);
-        std::process::exit(1);
-    });
-
-    let now = chrono::Utc::now();
-    let timestamp = now.format("%Y-%m-%d-%H-%M-%S-%3f");
+    let binary_hash = hex::encode(Sha256::digest(&mmap));
+    let timestamp = chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S-%3f");
 
     let file_name = format!("{program_name}__{timestamp}.profile.json");
     let local_output_path = profiles_dir.join(&file_name);
@@ -124,7 +118,7 @@ pub fn run(command: ProfileCommand) {
     // Start the flamegraph server in the background.
     if has_frontend_assets(&profile_root) {
         let url = format!("http://{SERVER_HOST}:{SERVER_PORT}/?program={program_name}");
-        match serve::serve_background(&profile_root, SERVER_PORT, program_name) {
+        match serve::serve_background(&profile_root, SERVER_PORT) {
             Ok(_) => output::print_flamegraph_link(&url),
             Err(_) => {
                 // Port busy; server is already running, so show the link.
@@ -136,7 +130,7 @@ pub fn run(command: ProfileCommand) {
     }
 }
 
-fn run_diff(program: String) {
+fn run_diff(program: &str) {
     let profile_root = profile_web_root();
     ensure_frontend_assets(&profile_root);
     println!("http://{SERVER_HOST}:{SERVER_PORT}/?program={program}&view=diff");
@@ -175,7 +169,7 @@ fn profile_web_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn resolve_program_version(elf_path: &std::path::Path, program_name: &str) -> String {
+fn resolve_program_version(elf_path: &Path, program_name: &str) -> String {
     let workspace_root = find_workspace_root(elf_path)
         .or_else(|| std::env::current_dir().ok().and_then(|cwd| find_workspace_root(&cwd)));
 
@@ -202,11 +196,8 @@ fn resolve_program_version(elf_path: &std::path::Path, program_name: &str) -> St
 }
 
 fn ensure_gh_installed() {
-    let status = Command::new("gh")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let status =
+        Command::new("gh").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status();
 
     match status {
         Ok(s) if s.success() => {}
@@ -245,7 +236,7 @@ fn create_gist(path: &Path, desc: &str) -> String {
     url.to_string()
 }
 
-fn find_workspace_root(start: &std::path::Path) -> Option<PathBuf> {
+fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     let mut cur = if start.is_dir() { start.to_path_buf() } else { start.parent()?.to_path_buf() };
 
     loop {
@@ -274,10 +265,7 @@ fn find_matching_package_version(
             continue;
         };
 
-        for entry in entries {
-            let Ok(entry) = entry else {
-                continue;
-            };
+        for entry in entries.flatten() {
             let path = entry.path();
 
             if path.is_dir() {
@@ -293,45 +281,28 @@ fn find_matching_package_version(
                 continue;
             }
 
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(value) = content.parse::<Value>() else {
-                continue;
-            };
-            let Some(package) = value.get("package").and_then(|v| v.as_table()) else {
-                continue;
-            };
-            let Some(name) = package.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !candidates.contains(name) {
-                continue;
+            if let Some(version) = matching_version(&path, candidates) {
+                return Some(version);
             }
-            let Some(version) = package.get("version").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            return Some(version.to_string());
         }
     }
 
     None
 }
 
-fn read_workspace_version(workspace_root: &std::path::Path) -> Option<String> {
+/// The version in the manifest at `path`, if it names one of `candidates`.
+fn matching_version(path: &Path, candidates: &HashSet<String>) -> Option<String> {
+    let value: Value = fs::read_to_string(path).ok()?.parse().ok()?;
+    let package = value.get("package")?;
+    if !candidates.contains(package.get("name")?.as_str()?) {
+        return None;
+    }
+    Some(package.get("version")?.as_str()?.to_string())
+}
+
+fn read_workspace_version(workspace_root: &Path) -> Option<String> {
     let cargo = workspace_root.join("Cargo.toml");
     let content = fs::read_to_string(cargo).ok()?;
     let value: Value = content.parse().ok()?;
     value.get("workspace")?.get("package")?.get("version")?.as_str().map(ToString::to_string)
-}
-
-fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-
-    copy(&mut file, &mut hasher)?;
-
-    let result = hasher.finalize();
-    let hex = hex::encode(result);
-    Ok(hex)
 }

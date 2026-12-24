@@ -61,23 +61,13 @@ impl<'a> DwarfResolver<'a> {
         };
 
         let mut stack = Vec::new();
-        loop {
-            match frames_iter.next() {
-                Ok(Some(frame)) => {
-                    let name = match &frame.function {
-                        Some(f) => match f.demangle() {
-                            Ok(cow) => cow.into_owned(),
-                            Err(_) => {
-                                f.raw_name().map_or_else(|_| "[unknown]".into(), |n| n.to_string())
-                            }
-                        },
-                        None => "[unknown]".into(),
-                    };
-                    stack.push(name);
-                }
-                Ok(None) => break,
-                Err(_) => break,
-            }
+        while let Ok(Some(frame)) = frames_iter.next() {
+            let name = frame
+                .function
+                .as_ref()
+                .and_then(|f| f.demangle().or_else(|_| f.raw_name()).ok())
+                .map_or_else(|| "[unknown]".into(), |name| name.into_owned());
+            stack.push(name);
         }
 
         if stack.is_empty() { vec!["[unknown]".into()] } else { stack }

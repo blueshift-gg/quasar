@@ -1,5 +1,8 @@
 use {
-    crate::types::{Idl, IdlCodec, IdlPdaSeed, IdlResolver, IdlType, IdlTypeDef},
+    super::model::{builtin_defined_primitive, dynamic_payload_type, is_string_type},
+    crate::types::{
+        Idl, IdlCodec, IdlErrorDef, IdlInstruction, IdlPdaSeed, IdlResolver, IdlType, IdlTypeDef,
+    },
     quasar_schema::pascal_to_snake,
     std::{collections::HashMap, fmt::Write},
 };
@@ -96,7 +99,7 @@ fn emit_type_defs(out: &mut String, prefix: &str, types: &[IdlTypeDef]) {
             writeln!(out, "    uint8_t _pad;").unwrap();
         }
         for field in &td.fields {
-            emit_struct_field(out, prefix, &field.name, &field.ty, field.codec.as_ref());
+            emit_struct_field(out, prefix, &field.name, &field.ty);
         }
         writeln!(out, "}} {prefix}_{snake}_t;\n").unwrap();
     }
@@ -151,13 +154,12 @@ fn emit_instructions(out: &mut String, prefix: &str, idl: &Idl) {
         }
         writeln!(out, "}} {prefix}_{ix_snake}_accounts_t;\n").unwrap();
 
-        let has_args = !ix.args.is_empty();
         writeln!(out, "typedef struct {{").unwrap();
-        if !has_args {
+        if ix.args.is_empty() {
             writeln!(out, "    uint8_t _pad;").unwrap();
         }
         for arg in &ix.args {
-            emit_struct_field(out, prefix, &arg.name, &arg.ty, arg.codec.as_ref());
+            emit_struct_field(out, prefix, &arg.name, &arg.ty);
         }
         writeln!(out, "}} {prefix}_{ix_snake}_args_t;\n").unwrap();
 
@@ -184,34 +186,23 @@ fn emit_instructions(out: &mut String, prefix: &str, idl: &Idl) {
             .unwrap();
         }
 
-        let pda_count =
-            ix.accounts.iter().filter(|a| matches!(a.resolver, IdlResolver::Pda { .. })).count();
-        if pda_count > 0 {
-            writeln!(out, "    Pubkey pda_keys[{pda_count}];").unwrap();
+        let pdas: Vec<_> =
+            ix.accounts.iter().filter(|a| matches!(a.resolver, IdlResolver::Pda { .. })).collect();
+        if !pdas.is_empty() {
+            writeln!(out, "    Pubkey pda_keys[{}];", pdas.len()).unwrap();
         }
-
-        let mut pda_name_to_idx: HashMap<&str, usize> = HashMap::new();
-        {
-            let mut idx = 0usize;
-            for acc in &ix.accounts {
-                if matches!(acc.resolver, IdlResolver::Pda { .. }) {
-                    pda_name_to_idx.insert(acc.name.as_str(), idx);
-                    idx += 1;
-                }
-            }
-        }
+        let pda_name_to_idx: HashMap<&str, usize> =
+            pdas.iter().enumerate().map(|(i, acc)| (acc.name.as_str(), i)).collect();
 
         // derive pdas
-        let mut pda_idx = 0usize;
-        for acc in &ix.accounts {
-            if let IdlResolver::Pda { ref seeds, .. } = acc.resolver {
+        for (pda_idx, acc) in pdas.iter().enumerate() {
+            if let IdlResolver::Pda { seeds, .. } = &acc.resolver {
                 emit_pda_derivation(out, seeds, &upper, pda_idx, &pda_name_to_idx);
-                pda_idx += 1;
             }
         }
 
         // build account metas
-        pda_idx = 0;
+        let mut pda_idx = 0;
         for (i, acc) in ix.accounts.iter().enumerate() {
             let key_expr = if matches!(acc.resolver, IdlResolver::Pda { .. }) {
                 let expr = format!("&pda_keys[{pda_idx}]");
@@ -238,50 +229,30 @@ fn emit_instructions(out: &mut String, prefix: &str, idl: &Idl) {
             ix_upper = ix_snake.to_ascii_uppercase(),
         )
         .unwrap();
-        if has_args {
-            if ix.args.iter().any(|arg| is_dynamic_with_codec(&arg.ty, arg.codec.as_ref())) {
-                for arg in
-                    ix.args.iter().filter(|arg| !is_dynamic_with_codec(&arg.ty, arg.codec.as_ref()))
-                {
-                    out.push_str(&serialize_field_expr(
-                        &format!("args->{}", arg.name),
-                        &arg.ty,
-                        arg.codec.as_ref(),
-                        &idl.types,
-                        1,
-                    ));
-                }
-                for arg in
-                    ix.args.iter().filter(|arg| is_dynamic_with_codec(&arg.ty, arg.codec.as_ref()))
-                {
-                    out.push_str(&serialize_compact_header_expr(
-                        &format!("args->{}", arg.name),
-                        &arg.ty,
-                        arg.codec.as_ref(),
-                        1,
-                    ));
-                }
-                for arg in
-                    ix.args.iter().filter(|arg| is_dynamic_with_codec(&arg.ty, arg.codec.as_ref()))
-                {
-                    out.push_str(&serialize_compact_tail_expr(
-                        &format!("args->{}", arg.name),
-                        &arg.ty,
-                        arg.codec.as_ref(),
-                        1,
-                    ));
-                }
-            } else {
-                for arg in &ix.args {
-                    out.push_str(&serialize_field_expr(
-                        &format!("args->{}", arg.name),
-                        &arg.ty,
-                        arg.codec.as_ref(),
-                        &idl.types,
-                        1,
-                    ));
-                }
-            }
+        let (dyn_args, fixed_args): (Vec<_>, Vec<_>) =
+            ix.args.iter().partition(|arg| is_dynamic_with_codec(&arg.ty, arg.codec.as_ref()));
+        for arg in &fixed_args {
+            out.push_str(&serialize_field_expr(
+                &format!("args->{}", arg.name),
+                &arg.ty,
+                arg.codec.as_ref(),
+                &idl.types,
+                1,
+            ));
+        }
+        for arg in &dyn_args {
+            out.push_str(&serialize_compact_header_expr(
+                &format!("args->{}", arg.name),
+                &arg.ty,
+                arg.codec.as_ref(),
+            ));
+        }
+        for arg in &dyn_args {
+            out.push_str(&serialize_compact_tail_expr(
+                &format!("args->{}", arg.name),
+                &arg.ty,
+                arg.codec.as_ref(),
+            ));
         }
 
         // append remaining accounts
@@ -444,7 +415,7 @@ fn emit_raw_arg_seed(out: &mut String, index: usize, path: &str) {
     .unwrap();
 }
 
-fn account_field_seed_inputs(ix: &crate::types::IdlInstruction) -> Vec<(String, String)> {
+fn account_field_seed_inputs(ix: &IdlInstruction) -> Vec<(String, String)> {
     let mut inputs = Vec::new();
     for acc in &ix.accounts {
         let IdlResolver::Pda { seeds, .. } = &acc.resolver else {
@@ -466,10 +437,10 @@ fn account_field_seed_inputs(ix: &crate::types::IdlInstruction) -> Vec<(String, 
 }
 
 fn account_field_seed_input_name(path: &str, field: &str) -> String {
-    format!("{}_{}_seed", path, field.split('.').collect::<Vec<_>>().join("_"))
+    format!("{}_{}_seed", path, field.replace('.', "_"))
 }
 
-fn emit_error_codes(out: &mut String, prefix: &str, errors: &[crate::types::IdlErrorDef]) {
+fn emit_error_codes(out: &mut String, prefix: &str, errors: &[IdlErrorDef]) {
     if errors.is_empty() {
         return;
     }
@@ -501,23 +472,6 @@ fn primitive_c_type(primitive: &str) -> Option<&'static str> {
     }
 }
 
-fn builtin_defined_primitive(name: &str) -> Option<&'static str> {
-    match name {
-        "PodBool" => Some("bool"),
-        "PodU8" => Some("u8"),
-        "PodI8" => Some("i8"),
-        "PodU16" => Some("u16"),
-        "PodI16" => Some("i16"),
-        "PodU32" => Some("u32"),
-        "PodI32" => Some("i32"),
-        "PodU64" => Some("u64"),
-        "PodI64" => Some("i64"),
-        "PodU128" => Some("u128"),
-        "PodI128" => Some("i128"),
-        _ => None,
-    }
-}
-
 fn c_type(ty: &IdlType, prefix: &str) -> String {
     match ty {
         IdlType::Primitive(p) => primitive_c_type(p).unwrap_or("uint8_t *").into(),
@@ -536,17 +490,6 @@ fn c_type(ty: &IdlType, prefix: &str) -> String {
     }
 }
 
-fn is_fixed_array_type(ty: &IdlType) -> bool {
-    matches!(ty, IdlType::Array { .. })
-}
-
-fn fixed_array_size(ty: &IdlType) -> usize {
-    match ty {
-        IdlType::Array { array: (_inner, size) } => *size,
-        _ => 1,
-    }
-}
-
 fn is_128bit(ty: &IdlType) -> bool {
     matches!(ty, IdlType::Primitive(p) if p == "u128" || p == "i128")
 }
@@ -555,22 +498,7 @@ fn is_dynamic_with_codec(ty: &IdlType, codec: Option<&IdlCodec>) -> bool {
     codec.is_some() && dynamic_payload_type(ty).is_some()
 }
 
-fn dynamic_payload_type(ty: &IdlType) -> Option<&IdlType> {
-    match ty {
-        IdlType::Primitive(p) if p == "string" => Some(ty),
-        IdlType::Vec { .. } => Some(ty),
-        IdlType::Option { option } => dynamic_payload_type(option),
-        _ => None,
-    }
-}
-
-fn emit_struct_field(
-    out: &mut String,
-    prefix: &str,
-    name: &str,
-    ty: &IdlType,
-    _codec: Option<&IdlCodec>,
-) {
+fn emit_struct_field(out: &mut String, prefix: &str, name: &str, ty: &IdlType) {
     let (is_opt, inner) = match ty {
         IdlType::Option { option } => (true, option.as_ref()),
         other => (false, other),
@@ -599,8 +527,7 @@ fn emit_struct_field(
             }
         }
         writeln!(out, "    uint32_t {name}_len;").unwrap();
-    } else if is_fixed_array_type(inner) {
-        let size = fixed_array_size(inner);
+    } else if let IdlType::Array { array: (_, size) } = inner {
         writeln!(out, "    uint8_t {name}[{size}];").unwrap();
     } else if is_128bit(inner) {
         writeln!(out, "    uint8_t {name}[16];").unwrap();
@@ -619,11 +546,7 @@ fn static_data_overhead(ty: &IdlType, codec: Option<&IdlCodec>, types: &[IdlType
             "u128" | "i128" => 16,
             "pubkey" => 32,
             "string" => {
-                if let Some(c) = codec {
-                    c.prefix_bytes()
-                } else {
-                    4 // borsh-style u32 prefix
-                }
+                codec.map_or(4, IdlCodec::prefix_bytes) // borsh-style u32 prefix
             }
             _ => 0,
         },
@@ -642,11 +565,7 @@ fn static_data_overhead(ty: &IdlType, codec: Option<&IdlCodec>, types: &[IdlType
             })
             .unwrap_or(0),
         IdlType::Vec { .. } => {
-            if let Some(c) = codec {
-                c.prefix_bytes()
-            } else {
-                4 // borsh-style u32 prefix
-            }
+            codec.map_or(4, IdlCodec::prefix_bytes) // borsh-style u32 prefix
         }
         IdlType::Array { array: (_inner, size) } => *size,
         IdlType::Generic { generic } => {
@@ -656,25 +575,9 @@ fn static_data_overhead(ty: &IdlType, codec: Option<&IdlCodec>, types: &[IdlType
 }
 
 fn serialize_dyn_bytes(name: &str, prefix_bytes: usize, t: &str) -> String {
-    let pb = prefix_bytes;
-    let write_prefix = match prefix_bytes {
-        1 => format!("{t}data_buf[off++] = (uint8_t){name}_len;\n"),
-        2 => format!(
-            "{t}{{ uint16_t slen = (uint16_t){name}_len; data_buf[off] = (uint8_t)slen; \
-             data_buf[off+1] = (uint8_t)(slen >> 8); off += 2; }}\n"
-        ),
-        4 => format!(
-            "{t}{{ uint32_t slen = {name}_len; data_buf[off] = (uint8_t)slen; data_buf[off+1] = \
-             (uint8_t)(slen >> 8); data_buf[off+2] = (uint8_t)(slen >> 16); data_buf[off+3] = \
-             (uint8_t)(slen >> 24); off += 4; }}\n"
-        ),
-        _ => format!(
-            "{t}{{ uint64_t slen = (uint64_t){name}_len; for (int i = 0; i < 8; i++) {{ \
-             data_buf[off + i] = (uint8_t)(slen >> (i * 8)); }} off += 8; }}\n"
-        ),
-    };
+    let write_prefix = serialize_prefix_expr(&format!("{name}_len"), prefix_bytes, t);
     format!(
-        "{t}if (off + {pb} + {name}_len > data_buf_len) return 0;\n{write_prefix}{t}for (uint32_t \
+        "{t}if (off + {prefix_bytes} + {name}_len > data_buf_len) return 0;\n{write_prefix}{t}for (uint32_t \
          i = 0; i < {name}_len; i++) data_buf[off++] = {name}[i];\n"
     )
 }
@@ -698,41 +601,24 @@ fn serialize_prefix_expr(len_expr: &str, prefix_bytes: usize, t: &str) -> String
     }
 }
 
-fn serialize_compact_header_expr(
-    name: &str,
-    ty: &IdlType,
-    codec: Option<&IdlCodec>,
-    indent: usize,
-) -> String {
-    let t = "    ".repeat(indent);
+fn serialize_compact_header_expr(name: &str, ty: &IdlType, codec: Option<&IdlCodec>) -> String {
     if matches!(ty, IdlType::Option { .. }) {
-        return format!("{t}data_buf[off++] = {name}_present ? 1 : 0;\n");
+        return format!("    data_buf[off++] = {name}_present ? 1 : 0;\n");
     }
-    serialize_prefix_expr(&format!("{name}_len"), codec.map_or(4, IdlCodec::prefix_bytes), &t)
+    serialize_prefix_expr(&format!("{name}_len"), codec.map_or(4, IdlCodec::prefix_bytes), "    ")
 }
 
-fn serialize_compact_tail_expr(
-    name: &str,
-    ty: &IdlType,
-    codec: Option<&IdlCodec>,
-    indent: usize,
-) -> String {
-    let t = "    ".repeat(indent);
+fn serialize_compact_tail_expr(name: &str, ty: &IdlType, codec: Option<&IdlCodec>) -> String {
     let Some(payload_ty) = dynamic_payload_type(ty) else {
         return String::new();
     };
     let prefix_bytes = codec.map_or(4, IdlCodec::prefix_bytes);
-    let mut out = String::new();
-    if matches!(ty, IdlType::Option { .. }) {
-        writeln!(out, "{t}if ({name}_present) {{").unwrap();
-        let ti = "    ".repeat(indent + 1);
-        out.push_str(&serialize_prefix_expr(&format!("{name}_len"), prefix_bytes, &ti));
-        out.push_str(&serialize_payload_bytes(name, payload_ty, &ti));
-        writeln!(out, "{t}}}").unwrap();
-    } else {
-        out.push_str(&serialize_payload_bytes(name, payload_ty, &t));
+    if !matches!(ty, IdlType::Option { .. }) {
+        return serialize_payload_bytes(name, payload_ty, "    ");
     }
-    out
+    let len = serialize_prefix_expr(&format!("{name}_len"), prefix_bytes, "        ");
+    let payload = serialize_payload_bytes(name, payload_ty, "        ");
+    format!("    if ({name}_present) {{\n{len}{payload}    }}\n")
 }
 
 fn serialize_payload_bytes(name: &str, ty: &IdlType, t: &str) -> String {
@@ -779,16 +665,8 @@ fn serialize_field_expr(
 ) -> String {
     let t = "    ".repeat(indent);
 
-    // Handle dynamic string with codec
-    if let IdlType::Primitive(p) = ty
-        && p == "string"
-        && let Some(c) = codec
-    {
-        return serialize_dyn_bytes(name, c.prefix_bytes(), &t);
-    }
-
-    // Handle Vec with codec
-    if let IdlType::Vec { .. } = ty
+    // Handle dynamic string or Vec with codec
+    if (is_string_type(ty) || matches!(ty, IdlType::Vec { .. }))
         && let Some(c) = codec
     {
         return serialize_dyn_bytes(name, c.prefix_bytes(), &t);
@@ -905,16 +783,8 @@ fn decode_field_expr(
 ) -> String {
     let t = "    ".repeat(depth);
 
-    // Handle dynamic string with codec
-    if let IdlType::Primitive(p) = ty
-        && p == "string"
-        && let Some(c) = codec
-    {
-        return decode_dyn_bytes(name, c.prefix_bytes(), &t);
-    }
-
-    // Handle Vec with codec
-    if let IdlType::Vec { .. } = ty
+    // Handle dynamic string or Vec with codec
+    if (is_string_type(ty) || matches!(ty, IdlType::Vec { .. }))
         && let Some(c) = codec
     {
         return decode_dyn_bytes(name, c.prefix_bytes(), &t);

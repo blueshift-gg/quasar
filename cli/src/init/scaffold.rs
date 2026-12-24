@@ -224,20 +224,16 @@ quasar-lang = {quasar_lang_dep}
         out.push_str("solana-instruction = { version = \"=4.0.0\" }\n");
     }
 
-    match test_language {
-        TestLanguage::None => {}
-        TestLanguage::Rust => {
-            out.push_str(
-                r#"
+    if matches!(test_language, TestLanguage::Rust) {
+        out.push_str(
+            r#"
 [dev-dependencies]
 mollusk-svm = "=0.17.1-agave-4.5.0-rc.1"
 solana-account = { version = "5.2.0" }
 solana-address = { version = "=2.9.0", features = ["decode"] }
 solana-instruction = { version = "=4.0.0", features = ["bincode"] }
 "#,
-            );
-        }
-        TestLanguage::TypeScript => {}
+        );
     }
 
     out

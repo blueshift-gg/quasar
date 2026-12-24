@@ -1,4 +1,10 @@
-use {goblin::elf::Elf, std::path::Path};
+use {
+    goblin::{
+        elf::{Elf, Symtab, sym::STT_FUNC},
+        strtab::Strtab,
+    },
+    std::path::Path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DebugLevel {
@@ -64,41 +70,32 @@ pub(crate) fn load(mmap: &[u8], path: &Path) -> ElfInfo {
     let has_symtab =
         elf.section_headers.iter().any(|sh| sh.sh_type == goblin::elf::section_header::SHT_SYMTAB);
 
-    let has_dynsym = !elf.dynsyms.is_empty();
-
-    let debug_level = match (has_debug_info, has_symtab, has_dynsym) {
-        (true, _, _) => DebugLevel::Dwarf,
-        (false, true, _) => DebugLevel::SymbolsOnly,
-        (false, false, true) => DebugLevel::SymbolsOnly,
-        (false, false, false) => DebugLevel::Stripped,
+    let debug_level = if has_debug_info {
+        DebugLevel::Dwarf
+    } else if has_symtab || !elf.dynsyms.is_empty() {
+        DebugLevel::SymbolsOnly
+    } else {
+        DebugLevel::Stripped
     };
 
     // Collect from .symtab first, fall back to .dynsym
-    let mut symbols: Vec<Symbol> = elf
-        .syms
-        .iter()
-        .filter(|sym| sym.st_type() == goblin::elf::sym::STT_FUNC && sym.st_size > 0)
-        .filter_map(|sym| {
-            let name = elf.strtab.get_at(sym.st_name)?;
-            let demangled = rustc_demangle::demangle(name).to_string();
-            Some(Symbol { addr: sym.st_value, size: sym.st_size, name: demangled })
-        })
-        .collect();
-
+    let mut symbols = function_symbols(&elf.syms, &elf.strtab);
     if symbols.is_empty() {
-        symbols = elf
-            .dynsyms
-            .iter()
-            .filter(|sym| sym.st_type() == goblin::elf::sym::STT_FUNC && sym.st_size > 0)
-            .filter_map(|sym| {
-                let name = elf.dynstrtab.get_at(sym.st_name)?;
-                let demangled = rustc_demangle::demangle(name).to_string();
-                Some(Symbol { addr: sym.st_value, size: sym.st_size, name: demangled })
-            })
-            .collect();
+        symbols = function_symbols(&elf.dynsyms, &elf.dynstrtab);
     }
 
     symbols.sort_by_key(|s| s.addr);
 
     ElfInfo { text_offset, text_size, text_base_addr, symbols, debug_level }
+}
+
+fn function_symbols(symbols: &Symtab, names: &Strtab) -> Vec<Symbol> {
+    symbols
+        .iter()
+        .filter(|sym| sym.st_type() == STT_FUNC && sym.st_size > 0)
+        .filter_map(|sym| {
+            let name = rustc_demangle::demangle(names.get_at(sym.st_name)?).to_string();
+            Some(Symbol { addr: sym.st_value, size: sym.st_size, name })
+        })
+        .collect()
 }

@@ -5,7 +5,6 @@ use {
         collections::HashMap,
         fs,
         io::{BufWriter, Write},
-        mem,
         path::Path,
     },
 };
@@ -30,18 +29,9 @@ fn green(s: &str) -> String {
     format!("\x1b[38;5;83m{s}\x1b[0m")
 }
 
-fn bar_fill(s: &str) -> String {
-    cyan(s)
-}
-
 const LAST_PROFILE: &str = "target/profile/.last-profile";
 
-pub(crate) fn print_summary(
-    result: &ProfileResult,
-    program_name: &str,
-    _binary_size: u64,
-    expand: bool,
-) {
+pub(crate) fn print_summary(result: &ProfileResult, program_name: &str, expand: bool) {
     println!();
     let total = result.total_cus;
     let fn_count = result.function_cus.len();
@@ -78,12 +68,10 @@ pub(crate) fn print_summary(
         return;
     }
 
-    let has_baseline = prev.is_some();
-
     if expand {
         print_full_table(result, prev.as_ref(), total, fn_count);
-    } else if has_baseline {
-        print_deltas(result, prev.as_ref().unwrap(), total);
+    } else if let Some(prev) = &prev {
+        print_deltas(result, prev, total);
     } else {
         print_top_functions(result, total);
     }
@@ -204,7 +192,7 @@ fn print_full_table(
             "  {:>8} {}  {}{}  {}{}",
             format_cu(*cus),
             dim(&format!("{pct:>5.1}%")),
-            bar_fill(&bar_filled),
+            cyan(&bar_filled),
             dim(&bar_empty),
             simplify_name(name),
             delta,
@@ -256,30 +244,18 @@ fn simplify_name(name: &str) -> String {
     }
 
     // Handle `<Type as Trait>::method` as `Type::method`.
-    let working = if name.starts_with('<') {
-        if let Some(rest) = name.strip_prefix('<') {
-            // Find matching '>' for the impl block
-            if let Some(as_pos) = rest.find(" as ") {
-                let type_part = &rest[..as_pos];
-                // Find the closing '>'
-                if let Some(gt_pos) = rest[as_pos..].find('>') {
-                    let after = &rest[as_pos + gt_pos + 1..];
-                    format!("{type_part}{after}")
-                } else {
-                    type_part.to_string()
-                }
-            } else if let Some(gt_pos) = rest.find('>') {
-                let type_part = &rest[..gt_pos];
-                let after = &rest[gt_pos + 1..];
-                format!("{type_part}{after}")
+    let working = match name.strip_prefix('<') {
+        None => name.to_string(),
+        Some(rest) => {
+            if let Some((ty, tail)) = rest.split_once(" as ") {
+                let after = tail.split_once('>').map_or("", |(_, after)| after);
+                format!("{ty}{after}")
+            } else if let Some((ty, after)) = rest.split_once('>') {
+                format!("{ty}{after}")
             } else {
                 name.to_string()
             }
-        } else {
-            name.to_string()
         }
-    } else {
-        name.to_string()
     };
 
     // Strip generic parameters <...>
@@ -296,29 +272,20 @@ fn simplify_name(name: &str) -> String {
 
     // Take the last N meaningful segments
     let segments: Vec<&str> = result.split("::").filter(|s| !s.is_empty()).collect();
-    let simplified = if segments.is_empty() {
-        return name.to_string();
-    } else if segments.len() <= 2 {
-        segments.join("::")
-    } else {
+    let take = match segments.len() {
+        0 => return name.to_string(),
         // Take last 2, but if the second-to-last is a single char or starts with
         // lowercase (like a module), take 3
-        let last2 = &segments[segments.len() - 2..];
-        if last2[0].len() <= 1 || last2[0].starts_with(|c: char| c.is_lowercase()) {
-            if segments.len() >= 3 {
-                segments[segments.len() - 3..].join("::")
-            } else {
-                last2.join("::")
-            }
-        } else {
-            last2.join("::")
+        n if n > 2 => {
+            let parent = segments[n - 2];
+            if parent.len() <= 1 || parent.starts_with(char::is_lowercase) { 3 } else { 2 }
         }
+        n => n,
     };
+    let simplified = segments[segments.len() - take..].join("::");
 
     // If we ended up with just a generic param like "T" or "U", use the method name
-    if simplified.is_empty()
-        || (simplified.len() == 1 && simplified.chars().next().unwrap().is_uppercase())
-    {
+    if simplified.len() == 1 && simplified.starts_with(char::is_uppercase) {
         // Grab the last `::segment` from the input name before generics.
         let last_fn = name.rsplit("::").next().unwrap_or(name).trim_end_matches([')', '(', ' ']);
         if last_fn.is_empty() || last_fn == name { name.to_string() } else { last_fn.to_string() }
@@ -406,23 +373,23 @@ fn frame_tree_from_stacks(result: &ProfileResult) -> FrameNode {
         }
     }
 
-    if synthetic.children.len() == 1 {
-        let (name, node) = synthetic.children.into_iter().next().unwrap();
-        return to_frame_node(name, node);
+    let mut children = frame_nodes(synthetic.children);
+    if children.len() == 1 {
+        return children.remove(0);
     }
-
-    let mut children: Vec<FrameNode> =
-        synthetic.children.into_iter().map(|(name, node)| to_frame_node(name, node)).collect();
-    children.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
     FrameNode { name: "all".to_string(), value: result.total_cus, children }
 }
 
-fn to_frame_node(name: String, mut node: BuildNode) -> FrameNode {
-    let children_map = mem::take(&mut node.children);
-    let mut children: Vec<FrameNode> = children_map
+/// Convert sibling nodes, hottest first.
+fn frame_nodes(nodes: HashMap<String, BuildNode>) -> Vec<FrameNode> {
+    let mut frames: Vec<FrameNode> = nodes
         .into_iter()
-        .map(|(child_name, child)| to_frame_node(child_name, child))
+        .map(|(name, node)| FrameNode {
+            name,
+            value: node.value,
+            children: frame_nodes(node.children),
+        })
         .collect();
-    children.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
-    FrameNode { name, value: node.value, children }
+    frames.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
+    frames
 }

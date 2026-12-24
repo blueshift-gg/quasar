@@ -135,14 +135,9 @@ fn preflight_instructions(surface: &ProgramSurface, report: &mut LintReport) {
 
 fn instruction_has_signer(instruction: &InstructionSurface) -> bool {
     instruction.accounts.iter().any(AccountMetaSurface::signer_required)
-        || instruction
-            .remaining_accounts
-            .as_deref()
-            .is_some_and(|remaining| remaining.contains("\"signer\":true"))
-        || instruction
-            .remaining_accounts
-            .as_deref()
-            .is_some_and(|remaining| remaining.contains("dynamic"))
+        || instruction.remaining_accounts.as_deref().is_some_and(|remaining| {
+            remaining.contains("\"signer\":true") || remaining.contains("dynamic")
+        })
 }
 
 fn graph_checks(surface: &ProgramSurface, report: &mut LintReport) {
@@ -215,7 +210,7 @@ fn connected_components(instruction: &InstructionSurface) -> Vec<Vec<String>> {
         components.push(component);
     }
 
-    if components.len() > 1 { components } else { Vec::new() }
+    components
 }
 
 fn is_graph_relevant(account: &AccountMetaSurface) -> bool {

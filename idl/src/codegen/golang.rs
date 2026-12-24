@@ -1,5 +1,8 @@
 use {
-    super::model::{ProgramModel, go_field_path},
+    super::model::{
+        ProgramModel, account_field_seed_inputs, account_field_type, arg_prefix_bytes,
+        dynamic_payload_type, go_field_path, is_direct_dynamic, is_optional_dynamic,
+    },
     crate::types::{Idl, IdlArg, IdlCodec, IdlPdaSeed, IdlResolver, IdlType, IdlTypeDef},
     quasar_schema::{snake_to_pascal, to_camel_case},
     std::fmt::Write,
@@ -11,7 +14,7 @@ use {
 /// AccountMeta).
 pub fn generate_go_client(idl: &Idl) -> String {
     let model = ProgramModel::new(idl);
-    let pkg_name = model.identity.go_package.clone();
+    let pkg_name = &model.identity.go_package;
     let mut out = String::new();
 
     // Package + imports
@@ -109,18 +112,10 @@ pub fn generate_go_client(idl: &Idl) -> String {
                     &idl.types,
                 ));
             }
-            let field_assigns: Vec<String> = type_def
-                .fields
-                .iter()
-                .map(|f| {
-                    let pascal = snake_to_pascal(&f.name);
-                    let camel = to_camel_case(&f.name);
-                    format!("\t\t{pascal}: {camel},")
-                })
-                .collect();
             writeln!(out, "\treturn &{} {{", type_def.name).unwrap();
-            for a in &field_assigns {
-                writeln!(out, "{a}").unwrap();
+            for f in &type_def.fields {
+                let (field, var) = (snake_to_pascal(&f.name), to_camel_case(&f.name));
+                writeln!(out, "\t\t{field}: {var},").unwrap();
             }
             out.push_str("\t}\n");
             out.push_str("}\n\n");
@@ -225,31 +220,16 @@ pub fn generate_go_client(idl: &Idl) -> String {
         // Compact wire format:
         //   [disc][fixed fields][all dynamic prefixes][all dynamic data]
         let disc_var = format!("{pascal_name}Discriminator");
-        let has_dyn = ix.args.iter().any(is_direct_dynamic);
         if ix.args.is_empty() {
             writeln!(out, "\tdata := {disc_var}[:]").unwrap();
-        } else if !has_dyn {
-            // Fixed-only path: simple inline serialisation.
-            writeln!(out, "\tdata := make([]byte, 0, 256)").unwrap();
-            writeln!(out, "\tdata = append(data, {disc_var}[:]...)").unwrap();
-            for arg in &ix.args {
-                out.push_str(&serialize_field_expr(
-                    &snake_to_pascal(&arg.name),
-                    &arg.ty,
-                    arg.codec.as_ref(),
-                    &idl.types,
-                ));
-            }
         } else {
-            // Compact 3-phase encoding.
-            let fixed_args: Vec<_> = ix.args.iter().filter(|a| !is_direct_dynamic(a)).collect();
             let dyn_args: Vec<_> = ix.args.iter().filter(|a| is_direct_dynamic(a)).collect();
 
             writeln!(out, "\tdata := make([]byte, 0, 256)").unwrap();
             writeln!(out, "\tdata = append(data, {disc_var}[:]...)").unwrap();
 
             // Phase 1: fixed fields
-            for arg in &fixed_args {
+            for arg in ix.args.iter().filter(|a| !is_direct_dynamic(a)) {
                 out.push_str(&serialize_field_expr(
                     &snake_to_pascal(&arg.name),
                     &arg.ty,
@@ -261,8 +241,6 @@ pub fn generate_go_client(idl: &Idl) -> String {
             // Pre-encode dynamic slices and group all length prefixes.
             for arg in &dyn_args {
                 let name = snake_to_pascal(&arg.name);
-                let prefix_bytes =
-                    arg.codec.as_ref().map_or(2, quasar_idl_schema::IdlCodec::prefix_bytes);
                 if is_optional_dynamic(&arg.ty) {
                     writeln!(out, "\tif input.{name} == nil {{").unwrap();
                     out.push_str("\t\tdata = append(data, 0)\n");
@@ -271,55 +249,18 @@ pub fn generate_go_client(idl: &Idl) -> String {
                     out.push_str("\t}\n");
                     continue;
                 }
+                let prefix_bytes = arg_prefix_bytes(arg);
                 match dynamic_payload_type(&arg.ty).expect("dynamic arg payload") {
                     IdlType::Primitive(p) if p == "string" => {
                         // Pre-encode string bytes so we know the length.
                         writeln!(out, "\t_{name}Bytes := []byte(input.{name})",).unwrap();
-                        match prefix_bytes {
-                            1 => writeln!(out, "\tdata = append(data, byte(len(_{name}Bytes)))",)
-                                .unwrap(),
-                            2 => writeln!(
-                                out,
-                                "\t{{ var _buf [2]byte; binary.LittleEndian.PutUint16(_buf[:], \
-                                 uint16(len(_{name}Bytes))); data = append(data, _buf[:]...) }}",
-                            )
-                            .unwrap(),
-                            4 => writeln!(
-                                out,
-                                "\t{{ var _buf [4]byte; binary.LittleEndian.PutUint32(_buf[:], \
-                                 uint32(len(_{name}Bytes))); data = append(data, _buf[:]...) }}",
-                            )
-                            .unwrap(),
-                            _ => writeln!(
-                                out,
-                                "\t{{ var _buf [8]byte; binary.LittleEndian.PutUint64(_buf[:], \
-                                 uint64(len(_{name}Bytes))); data = append(data, _buf[:]...) }}",
-                            )
-                            .unwrap(),
-                        }
+                        let len = append_uint("_buf", &format!("len(_{name}Bytes)"), prefix_bytes);
+                        writeln!(out, "\t{len}").unwrap();
                     }
-                    IdlType::Vec { .. } => match prefix_bytes {
-                        1 => writeln!(out, "\tdata = append(data, byte(len(input.{name})))",)
-                            .unwrap(),
-                        2 => writeln!(
-                            out,
-                            "\t{{ var _buf [2]byte; binary.LittleEndian.PutUint16(_buf[:], \
-                             uint16(len(input.{name}))); data = append(data, _buf[:]...) }}",
-                        )
-                        .unwrap(),
-                        4 => writeln!(
-                            out,
-                            "\t{{ var _buf [4]byte; binary.LittleEndian.PutUint32(_buf[:], \
-                             uint32(len(input.{name}))); data = append(data, _buf[:]...) }}",
-                        )
-                        .unwrap(),
-                        _ => writeln!(
-                            out,
-                            "\t{{ var _buf [8]byte; binary.LittleEndian.PutUint64(_buf[:], \
-                             uint64(len(input.{name}))); data = append(data, _buf[:]...) }}",
-                        )
-                        .unwrap(),
-                    },
+                    IdlType::Vec { .. } => {
+                        let len = append_uint("_buf", &format!("len(input.{name})"), prefix_bytes);
+                        writeln!(out, "\t{len}").unwrap();
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -327,8 +268,7 @@ pub fn generate_go_client(idl: &Idl) -> String {
             // Phase 3: tail data
             for arg in &dyn_args {
                 let name = snake_to_pascal(&arg.name);
-                let prefix_bytes =
-                    arg.codec.as_ref().map_or(2, quasar_idl_schema::IdlCodec::prefix_bytes);
+                let prefix_bytes = arg_prefix_bytes(arg);
                 let payload_ty = dynamic_payload_type(&arg.ty).expect("dynamic arg payload");
                 let optional = is_optional_dynamic(&arg.ty);
                 if optional {
@@ -341,64 +281,16 @@ pub fn generate_go_client(idl: &Idl) -> String {
                     IdlType::Primitive(p) if p == "string" => {
                         if optional {
                             writeln!(out, "{pad}_{name}Bytes := []byte({value})").unwrap();
-                            match prefix_bytes {
-                                1 => writeln!(
-                                    out,
-                                    "{pad}data = append(data, byte(len(_{name}Bytes)))"
-                                )
-                                .unwrap(),
-                                2 => writeln!(
-                                    out,
-                                    "{pad}{{ var _buf [2]byte; \
-                                     binary.LittleEndian.PutUint16(_buf[:], \
-                                     uint16(len(_{name}Bytes))); data = append(data, _buf[:]...) }}"
-                                )
-                                .unwrap(),
-                                4 => writeln!(
-                                    out,
-                                    "{pad}{{ var _buf [4]byte; \
-                                     binary.LittleEndian.PutUint32(_buf[:], \
-                                     uint32(len(_{name}Bytes))); data = append(data, _buf[:]...) }}"
-                                )
-                                .unwrap(),
-                                _ => writeln!(
-                                    out,
-                                    "{pad}{{ var _buf [8]byte; \
-                                     binary.LittleEndian.PutUint64(_buf[:], \
-                                     uint64(len(_{name}Bytes))); data = append(data, _buf[:]...) }}"
-                                )
-                                .unwrap(),
-                            }
+                            let len =
+                                append_uint("_buf", &format!("len(_{name}Bytes)"), prefix_bytes);
+                            writeln!(out, "{pad}{len}").unwrap();
                         }
                         writeln!(out, "{pad}data = append(data, _{name}Bytes...)").unwrap();
                     }
                     IdlType::Vec { vec } => {
                         if optional {
-                            match prefix_bytes {
-                                1 => writeln!(out, "{pad}data = append(data, byte(len({value})))")
-                                    .unwrap(),
-                                2 => writeln!(
-                                    out,
-                                    "{pad}{{ var _buf [2]byte; \
-                                     binary.LittleEndian.PutUint16(_buf[:], \
-                                     uint16(len({value}))); data = append(data, _buf[:]...) }}"
-                                )
-                                .unwrap(),
-                                4 => writeln!(
-                                    out,
-                                    "{pad}{{ var _buf [4]byte; \
-                                     binary.LittleEndian.PutUint32(_buf[:], \
-                                     uint32(len({value}))); data = append(data, _buf[:]...) }}"
-                                )
-                                .unwrap(),
-                                _ => writeln!(
-                                    out,
-                                    "{pad}{{ var _buf [8]byte; \
-                                     binary.LittleEndian.PutUint64(_buf[:], \
-                                     uint64(len({value}))); data = append(data, _buf[:]...) }}"
-                                )
-                                .unwrap(),
-                            }
+                            let len = append_uint("_buf", &format!("len({value})"), prefix_bytes);
+                            writeln!(out, "{pad}{len}").unwrap();
                         }
                         writeln!(out, "{pad}for _, item := range {value} {{").unwrap();
                         writeln!(out, "{pad}\t{}", go_vec_item_append(vec, "item")).unwrap();
@@ -433,22 +325,14 @@ pub fn generate_go_client(idl: &Idl) -> String {
                 "\tif len(data) >= {disc_len} && bytes.Equal(data[:{disc_len}], {name}EventDiscriminator[:]) {{",
             )
             .unwrap();
-            if let Some(td) = type_def {
-                if td.fields.is_empty() {
-                    writeln!(out, "\t\treturn &DecodedEvent{{Name: \"{}\", Data: nil}}", ev.name)
-                        .unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "\t\treturn &DecodedEvent{{Name: \"{}\", Data: Decode{}(data[{}:])}}",
-                        ev.name, ev.name, disc_len,
-                    )
-                    .unwrap();
+            let data = match type_def {
+                Some(td) if !td.fields.is_empty() => {
+                    format!("Decode{}(data[{disc_len}:])", ev.name)
                 }
-            } else {
-                writeln!(out, "\t\treturn &DecodedEvent{{Name: \"{}\", Data: nil}}", ev.name)
-                    .unwrap();
-            }
+                _ => "nil".to_string(),
+            };
+            writeln!(out, "\t\treturn &DecodedEvent{{Name: \"{}\", Data: {data}}}", ev.name)
+                .unwrap();
             out.push_str("\t}\n");
         }
         out.push_str("\treturn nil\n");
@@ -486,8 +370,7 @@ fn go_type(ty: &IdlType) -> String {
             "i32" => "int32".to_string(),
             "u64" => "uint64".to_string(),
             "i64" => "int64".to_string(),
-            "u128" => "[16]byte".to_string(),
-            "i128" => "[16]byte".to_string(),
+            "u128" | "i128" => "[16]byte".to_string(),
             "f32" => "float32".to_string(),
             "f64" => "float64".to_string(),
             "pubkey" => "solana.PublicKey".to_string(),
@@ -529,24 +412,74 @@ fn account_meta_expr(key_expr: &str, signer: bool, writable: bool) -> String {
     s
 }
 
-/// Returns `true` if the arg is a top-level dynamic type (string with codec or
-/// Vec with codec). These require compact 3-phase encoding at the instruction
-/// level.
-fn is_direct_dynamic(arg: &IdlArg) -> bool {
-    arg.codec.is_some() && dynamic_payload_type(&arg.ty).is_some()
-}
-
-fn dynamic_payload_type(ty: &IdlType) -> Option<&IdlType> {
-    match ty {
-        IdlType::Primitive(p) if p == "string" => Some(ty),
-        IdlType::Vec { .. } => Some(ty),
-        IdlType::Option { option } => dynamic_payload_type(option),
-        _ => None,
+/// Go name of the unsigned type `width` bytes wide, as in `uint16`, and that
+/// width. Anything but 1, 2 and 4 is 8.
+fn uint_width(width: usize) -> (usize, &'static str) {
+    match width {
+        1 => (1, "8"),
+        2 => (2, "16"),
+        4 => (4, "32"),
+        _ => (8, "64"),
     }
 }
 
-fn is_optional_dynamic(ty: &IdlType) -> bool {
-    matches!(ty, IdlType::Option { option } if dynamic_payload_type(option).is_some())
+/// Statements that append the low `width` bytes of `expr` through an array
+/// named `buf`.
+fn put_uint(buf: &str, expr: &str, width: usize) -> String {
+    let (width, bits) = uint_width(width);
+    format!(
+        "var {buf} [{width}]byte; binary.LittleEndian.PutUint{bits}({buf}[:], \
+         uint{bits}({expr})); data = append(data, {buf}[:]...)"
+    )
+}
+
+/// `put_uint` in a block, or a plain append for a single byte.
+fn append_uint(buf: &str, expr: &str, width: usize) -> String {
+    if width == 1 {
+        format!("data = append(data, byte({expr}))")
+    } else {
+        format!("{{ {} }}", put_uint(buf, expr, width))
+    }
+}
+
+fn serialize_string(name: &str, prefix_bytes: usize) -> String {
+    if prefix_bytes == 1 {
+        return format!(
+            "\tdata = append(data, byte(len([]byte(input.{name}))))\n\tdata = append(data, \
+             []byte(input.{name})...)\n"
+        );
+    }
+    let len = put_uint("buf", "len(b)", prefix_bytes);
+    format!("\t{{ b := []byte(input.{name}); {len}; data = append(data, b...) }}\n")
+}
+
+fn serialize_vec(name: &str, prefix_bytes: usize) -> String {
+    if prefix_bytes == 1 {
+        return format!(
+            "\tdata = append(data, byte(len(input.{name})))\n\tdata = append(data, \
+             input.{name}...)\n"
+        );
+    }
+    let len = put_uint("buf", &format!("len(input.{name})"), prefix_bytes);
+    format!("\t{{ {len}; data = append(data, input.{name}...) }}\n")
+}
+
+/// Read a length prefix, then bind `name` to that many bytes.
+fn decode_prefixed(t: &str, name: &str, prefix_bytes: usize, is_string: bool) -> String {
+    let (width, bits) = uint_width(prefix_bytes);
+    let len = if width == 1 {
+        "data[offset]".to_string()
+    } else {
+        format!("binary.LittleEndian.Uint{bits}(data[offset:])")
+    };
+    let mut value = format!("data[offset:offset+{name}Len]");
+    if is_string {
+        value = format!("string({value})");
+    }
+    format!(
+        "{t}{name}Len := int({len})\n{t}offset += {width}\n{t}{name} := {value}\n{t}offset += \
+         {name}Len\n"
+    )
 }
 
 fn go_vec_item_append(item: &IdlType, source: &str) -> String {
@@ -554,21 +487,10 @@ fn go_vec_item_append(item: &IdlType, source: &str) -> String {
         IdlType::Primitive(p) if p == "pubkey" => format!("data = append(data, {source}[:]...)"),
         IdlType::Primitive(p) => {
             let width = primitive_size(p);
-            match width {
-                1 => format!("data = append(data, byte({source}))"),
-                2 => format!(
-                    "{{ var buf [2]byte; binary.LittleEndian.PutUint16(buf[:], uint16({source})); \
-                     data = append(data, buf[:]...) }}"
-                ),
-                4 => format!(
-                    "{{ var buf [4]byte; binary.LittleEndian.PutUint32(buf[:], uint32({source})); \
-                     data = append(data, buf[:]...) }}"
-                ),
-                8 => format!(
-                    "{{ var buf [8]byte; binary.LittleEndian.PutUint64(buf[:], uint64({source})); \
-                     data = append(data, buf[:]...) }}"
-                ),
-                _ => format!("data = append(data, {source}[:]...)"),
+            if width > 8 {
+                format!("data = append(data, {source}[:]...)")
+            } else {
+                append_uint("buf", source, width)
             }
         }
         _ => format!("data = append(data, {source}...)"),
@@ -598,56 +520,14 @@ fn serialize_field_expr(
         && p == "string"
         && let Some(c) = codec
     {
-        let prefix_bytes = c.prefix_bytes();
-        return match prefix_bytes {
-            1 => format!(
-                "\tdata = append(data, byte(len([]byte(input.{name}))))\n\tdata = \
-                         append(data, []byte(input.{name})...)\n",
-            ),
-            2 => format!(
-                "\t{{ b := []byte(input.{name}); var buf [2]byte; \
-                         binary.LittleEndian.PutUint16(buf[:], uint16(len(b))); data = \
-                         append(data, buf[:]...); data = append(data, b...) }}\n",
-            ),
-            4 => format!(
-                "\t{{ b := []byte(input.{name}); var buf [4]byte; \
-                         binary.LittleEndian.PutUint32(buf[:], uint32(len(b))); data = \
-                         append(data, buf[:]...); data = append(data, b...) }}\n",
-            ),
-            _ => format!(
-                "\t{{ b := []byte(input.{name}); var buf [8]byte; \
-                         binary.LittleEndian.PutUint64(buf[:], uint64(len(b))); data = \
-                         append(data, buf[:]...); data = append(data, b...) }}\n",
-            ),
-        };
+        return serialize_string(name, c.prefix_bytes());
     }
 
     // Handle Vec with codec
     if let IdlType::Vec { .. } = ty
         && let Some(c) = codec
     {
-        let prefix_bytes = c.prefix_bytes();
-        return match prefix_bytes {
-            1 => format!(
-                "\tdata = append(data, byte(len(input.{name})))\n\tdata = append(data, \
-                     input.{name}...)\n",
-            ),
-            2 => format!(
-                "\t{{ var buf [2]byte; binary.LittleEndian.PutUint16(buf[:], \
-                     uint16(len(input.{name}))); data = append(data, buf[:]...); data = append(data, \
-                     input.{name}...) }}\n",
-            ),
-            4 => format!(
-                "\t{{ var buf [4]byte; binary.LittleEndian.PutUint32(buf[:], \
-                     uint32(len(input.{name}))); data = append(data, buf[:]...); data = append(data, \
-                     input.{name}...) }}\n",
-            ),
-            _ => format!(
-                "\t{{ var buf [8]byte; binary.LittleEndian.PutUint64(buf[:], \
-                     uint64(len(input.{name}))); data = append(data, buf[:]...); data = append(data, \
-                     input.{name}...) }}\n",
-            ),
-        };
+        return serialize_vec(name, c.prefix_bytes());
     }
 
     match ty {
@@ -692,11 +572,8 @@ fn serialize_field_expr(
                  math.Float64bits(input.{name})); data = append(data, buf[:]...) }}\n",
             ),
             "pubkey" => format!("\tdata = append(data, input.{name}[:]...)\n",),
-            "string" => format!(
-                "\t{{ b := []byte(input.{name}); var buf [4]byte; \
-                 binary.LittleEndian.PutUint32(buf[:], uint32(len(b))); data = append(data, \
-                 buf[:]...); data = append(data, b...) }}\n",
-            ),
+            // Plain string without codec uses a Borsh-style u32 prefix.
+            "string" => serialize_string(name, 4),
             _ => format!("\tdata = append(data, input.{name}...)\n"),
         },
         IdlType::Option { option } => {
@@ -722,14 +599,8 @@ fn serialize_field_expr(
                 format!("\tdata = append(data, input.{name}...)\n")
             }
         }
-        IdlType::Vec { .. } => {
-            // Vec without codec uses a Borsh-style u32 prefix.
-            format!(
-                "\t{{ var buf [4]byte; binary.LittleEndian.PutUint32(buf[:], \
-                 uint32(len(input.{name}))); data = append(data, buf[:]...); data = append(data, \
-                 input.{name}...) }}\n",
-            )
-        }
+        // Vec without codec uses a Borsh-style u32 prefix.
+        IdlType::Vec { .. } => serialize_vec(name, 4),
         IdlType::Array { array: (_inner, _size) } => {
             format!("\tdata = append(data, input.{name}[:]...)\n")
         }
@@ -762,50 +633,14 @@ fn decode_field_expr(
         && p == "string"
         && let Some(c) = codec
     {
-        let prefix_bytes = c.prefix_bytes();
-        return match prefix_bytes {
-            1 => format!(
-                "{t}{name}Len := int(data[offset])\n{t}offset += 1\n{t}{name} := \
-                         string(data[offset:offset+{name}Len])\n{t}offset += {name}Len\n",
-            ),
-            2 => format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint16(data[offset:]))\n{t}offset \
-                         += 2\n{t}{name} := string(data[offset:offset+{name}Len])\n{t}offset += {name}Len\n",
-            ),
-            4 => format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint32(data[offset:]))\n{t}offset \
-                         += 4\n{t}{name} := string(data[offset:offset+{name}Len])\n{t}offset += {name}Len\n",
-            ),
-            _ => format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint64(data[offset:]))\n{t}offset \
-                         += 8\n{t}{name} := string(data[offset:offset+{name}Len])\n{t}offset += {name}Len\n",
-            ),
-        };
+        return decode_prefixed(&t, name, c.prefix_bytes(), true);
     }
 
     // Handle Vec with codec
     if let IdlType::Vec { .. } = ty
         && let Some(c) = codec
     {
-        let prefix_bytes = c.prefix_bytes();
-        return match prefix_bytes {
-            1 => format!(
-                "{t}{name}Len := int(data[offset])\n{t}offset += 1\n{t}{name} := \
-                     data[offset:offset+{name}Len]\n{t}offset += {name}Len\n",
-            ),
-            2 => format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint16(data[offset:]))\n{t}offset += \
-                     2\n{t}{name} := data[offset:offset+{name}Len]\n{t}offset += {name}Len\n",
-            ),
-            4 => format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint32(data[offset:]))\n{t}offset += \
-                     4\n{t}{name} := data[offset:offset+{name}Len]\n{t}offset += {name}Len\n",
-            ),
-            _ => format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint64(data[offset:]))\n{t}offset += \
-                     8\n{t}{name} := data[offset:offset+{name}Len]\n{t}offset += {name}Len\n",
-            ),
-        };
+        return decode_prefixed(&t, name, c.prefix_bytes(), false);
     }
 
     match ty {
@@ -840,22 +675,12 @@ fn decode_field_expr(
                 "{t}var {name} solana.PublicKey\n{t}copy({name}[:], data[offset:offset+32])\n{t}offset \
                  += 32\n",
             ),
-            "string" => {
-                // Plain string without codec uses a Borsh-style u32 prefix.
-                format!(
-                    "{t}{name}Len := int(binary.LittleEndian.Uint32(data[offset:]))\n{t}offset += \
-                     4\n{t}{name} := string(data[offset:offset+{name}Len])\n{t}offset += {name}Len\n",
-                )
-            }
+            // Plain string without codec uses a Borsh-style u32 prefix.
+            "string" => decode_prefixed(&t, name, 4, true),
             _ => format!("{t}{name} := data[offset:] // unsupported type\n{t}_ = {name}\n",),
         },
-        IdlType::Vec { .. } => {
-            // Vec without codec uses a Borsh-style u32 prefix.
-            format!(
-                "{t}{name}Len := int(binary.LittleEndian.Uint32(data[offset:]))\n{t}offset += \
-                 4\n{t}{name} := data[offset:offset+{name}Len]\n{t}offset += {name}Len\n",
-            )
-        }
+        // Vec without codec uses a Borsh-style u32 prefix.
+        IdlType::Vec { .. } => decode_prefixed(&t, name, 4, false),
         IdlType::Array { array: (_inner, size) } => {
             format!(
                 "{t}var {name} [{size}]byte\n{t}copy({name}[:], data[offset:offset+{size}])\n{t}offset += \
@@ -900,60 +725,11 @@ fn decode_field_expr(
     }
 }
 
-struct AccountFieldSeedInput {
-    path: String,
-    field: String,
-    ty: IdlType,
-}
-
-fn account_field_seed_inputs(
-    ix: &crate::types::IdlInstruction,
-    idl: &Idl,
-) -> Vec<AccountFieldSeedInput> {
-    let mut inputs = Vec::new();
-    for acc in &ix.accounts {
-        let IdlResolver::Pda { seeds, .. } = &acc.resolver else {
-            continue;
-        };
-        for seed in seeds {
-            let IdlPdaSeed::AccountField { path, account, field } = seed else {
-                continue;
-            };
-            if inputs
-                .iter()
-                .any(|input: &AccountFieldSeedInput| input.path == *path && input.field == *field)
-            {
-                continue;
-            }
-            if let Some(ty) = account_field_type(idl, account, field) {
-                inputs.push(AccountFieldSeedInput { path: path.clone(), field: field.clone(), ty });
-            }
-        }
-    }
-    inputs
-}
-
-fn account_field_type(idl: &Idl, account: &str, field: &str) -> Option<IdlType> {
-    let mut current_account = account.to_string();
-    let mut field_ty = None;
-
-    for segment in field.split('.') {
-        let type_def = idl.types.iter().find(|ty| ty.name == current_account)?;
-        let field_def = type_def.fields.iter().find(|f| f.name == segment)?;
-        field_ty = Some(field_def.ty.clone());
-        if let IdlType::Defined { defined } = &field_def.ty {
-            current_account = defined.name.clone();
-        }
-    }
-
-    field_ty
-}
-
 fn account_field_seed_input_name(path: &str, field: &str) -> String {
     format!(
         "{}{}Seed",
         snake_to_pascal(path),
-        field.split('.').map(snake_to_pascal).collect::<Vec<_>>().join("")
+        field.split('.').map(snake_to_pascal).collect::<String>()
     )
 }
 

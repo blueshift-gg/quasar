@@ -18,7 +18,7 @@ pub(crate) fn profile(mmap: &[u8], info: &ElfInfo, resolver: &Resolver) -> Profi
     let mut leaf_counts: HashMap<String, u64> = HashMap::new();
     let mut total_cus: u64 = 0;
 
-    for (addr, _opcode) in walker {
+    for addr in walker {
         let stack = resolver.resolve(addr);
         total_cus += 1;
 

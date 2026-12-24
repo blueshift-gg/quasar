@@ -7,20 +7,23 @@ use {
     std::{fs, path::Path},
 };
 
-pub fn run_instruction(name: &str) -> CliResult {
+/// Turn `name` into snake case, or explain why it cannot name a Rust item.
+fn rust_identifier(name: &str, kind: &str, examples: &str) -> Result<String, CliError> {
     let snake = name.replace('-', "_");
-
-    // Validate: must be a valid Rust identifier (ascii alphanumeric + underscore,
-    // not starting with digit)
     if snake.is_empty()
         || snake.starts_with(|c: char| c.is_ascii_digit())
         || !snake.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Err(CliError::message(format!(
-            "invalid instruction name: \"{name}\"\n  must be a valid Rust identifier (e.g. \
-             transfer, create_pool)"
+            "invalid {kind} name: \"{name}\"\n  must be a valid Rust identifier (e.g. {examples})"
         )));
     }
+    Ok(snake)
+}
+
+pub fn run_instruction(name: &str) -> CliResult {
+    let snake = rust_identifier(name, "instruction", "transfer, create_pool")?;
+    let pascal = snake_to_pascal(&snake);
 
     let instructions_dir = Path::new("src").join("instructions");
     let lib_path = Path::new("src").join("lib.rs");
@@ -30,28 +33,18 @@ pub fn run_instruction(name: &str) -> CliResult {
     }
 
     let original = fs::read_to_string(&lib_path)?;
-    add_instruction_to_entrypoint(&original, &snake, &snake_to_pascal(&snake))?;
+    add_instruction_to_entrypoint(&original, &snake, &pascal)?;
 
     // Create instructions directory if it doesn't exist (minimal template)
     if !instructions_dir.exists() {
         fs::create_dir_all(&instructions_dir)?;
 
         // Wire up `mod instructions;` and `use instructions::*;` in lib.rs
-        let lib_content = fs::read_to_string(&lib_path)?;
+        let mut lib_content = fs::read_to_string(&lib_path)?;
         if !lib_content.contains("mod instructions;") {
-            // Insert after the last `use` or `mod` line at the top
-            let insert = "mod instructions;\nuse instructions::*;\n";
-            let updated = if let Some(pos) = lib_content.find("#[program]") {
-                let mut result = String::with_capacity(lib_content.len() + insert.len());
-                result.push_str(&lib_content[..pos]);
-                result.push_str(insert);
-                result.push('\n');
-                result.push_str(&lib_content[pos..]);
-                result
-            } else {
-                format!("{insert}\n{lib_content}")
-            };
-            fs::write(&lib_path, updated)?;
+            let pos = lib_content.find("#[program]").unwrap_or(0);
+            lib_content.insert_str(pos, "mod instructions;\nuse instructions::*;\n\n");
+            fs::write(&lib_path, lib_content)?;
             println!("  {} src/instructions/", style::success("created"));
         }
     }
@@ -62,7 +55,6 @@ pub fn run_instruction(name: &str) -> CliResult {
     }
 
     // Write the instruction file
-    let pascal = snake_to_pascal(&snake);
     let content = format!(
         r#"use quasar_lang::prelude::*;
 
@@ -87,19 +79,14 @@ impl {pascal} {{
     let existing_mod = fs::read_to_string(&mod_path).unwrap_or_default();
 
     if !existing_mod.contains(&format!("mod {snake};")) {
-        let new_line = format!("mod {snake};\npub use {snake}::*;\n");
-        let updated = format!("{existing_mod}{new_line}");
-        fs::write(&mod_path, updated)?;
+        fs::write(&mod_path, format!("{existing_mod}mod {snake};\npub use {snake}::*;\n"))?;
     }
 
     // Add the instruction to the #[program] block in lib.rs.
-    if lib_path.exists() {
-        let lib_content = fs::read_to_string(&lib_path)?;
-        let updated = add_instruction_to_entrypoint(&lib_content, &snake, &pascal)?;
-        fs::write(&lib_path, updated)?;
-        println!("  {} src/lib.rs", style::success("updated"));
-    }
+    let lib_content = fs::read_to_string(&lib_path)?;
+    fs::write(&lib_path, add_instruction_to_entrypoint(&lib_content, &snake, &pascal)?)?;
 
+    println!("  {} src/lib.rs", style::success("updated"));
     println!("  {} src/instructions/{snake}.rs", style::success("created"));
     println!("  {} src/instructions/mod.rs", style::success("updated"));
 
@@ -210,107 +197,39 @@ fn parse_discriminator(line: &str) -> Option<i64> {
 }
 
 pub fn run_state(name: &str) -> CliResult {
-    let snake = name.replace('-', "_");
-
-    if snake.is_empty()
-        || snake.starts_with(|c: char| c.is_ascii_digit())
-        || !snake.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(CliError::message(format!(
-            "invalid state name: \"{name}\"\n  must be a valid Rust identifier (e.g. vault, \
-             user_profile)"
-        )));
-    }
-
-    let pascal = snake_to_pascal(&snake);
-    let state_path = Path::new("src").join("state.rs");
-    let already_exists = state_path.exists();
-
-    if already_exists {
-        let existing = fs::read_to_string(&state_path)?;
-
-        let mut max_disc: i64 = 0;
-        for line in existing.lines() {
-            if let Some(n) = parse_discriminator(line)
-                && n > max_disc
-            {
-                max_disc = n;
-            }
-        }
-
-        let next_disc = max_disc + 1;
-        let new_struct = format!(
-            "\n#[account(discriminator = {next_disc})]\npub struct {pascal} {{\n    pub \
-             authority: Address,\n}}\n"
-        );
-
-        let updated = format!("{existing}{new_struct}");
-        fs::write(&state_path, updated)?;
-    } else {
-        let content = format!(
-            r#"use quasar_lang::prelude::*;
-
-#[account(discriminator = 1)]
-pub struct {pascal} {{
-    pub authority: Address,
-}}
-"#
-        );
-        fs::write(&state_path, content)?;
-    }
-
-    wire_module("state")?;
-    println!(
-        "  {} src/state.rs ({})",
-        style::success(if already_exists { "updated" } else { "created" }),
-        pascal,
-    );
-
-    Ok(())
+    let pascal = snake_to_pascal(&rust_identifier(name, "state", "vault, user_profile")?);
+    append_item("state", &pascal, |existing| {
+        let disc = existing.lines().filter_map(parse_discriminator).fold(0, i64::max) + 1;
+        format!(
+            "#[account(discriminator = {disc})]\npub struct {pascal} {{\n    pub authority: \
+             Address,\n}}\n"
+        )
+    })
 }
 
 pub fn run_error(name: &str) -> CliResult {
-    let snake = name.replace('-', "_");
+    let pascal = snake_to_pascal(&rust_identifier(name, "error", "vault_error, access_error")?);
+    append_item("errors", &pascal, |_| {
+        format!("#[error_code]\npub enum {pascal} {{\n    Unknown,\n}}\n")
+    })
+}
 
-    if snake.is_empty()
-        || snake.starts_with(|c: char| c.is_ascii_digit())
-        || !snake.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(CliError::message(format!(
-            "invalid error name: \"{name}\"\n  must be a valid Rust identifier (e.g. vault_error, \
-             access_error)"
-        )));
-    }
-
-    let pascal = snake_to_pascal(&snake);
-    let errors_path = Path::new("src").join("errors.rs");
-    let already_exists = errors_path.exists();
-
-    if already_exists {
-        let existing = fs::read_to_string(&errors_path)?;
-
-        let new_enum = format!("\n#[error_code]\npub enum {pascal} {{\n    Unknown,\n}}\n");
-
-        let updated = format!("{existing}{new_enum}");
-        fs::write(&errors_path, updated)?;
+/// Append an item to `src/{module}.rs`, creating and wiring up the module if
+/// needed. `item` gets the module's current source.
+fn append_item(module: &str, pascal: &str, item: impl FnOnce(&str) -> String) -> CliResult {
+    let path = Path::new("src").join(format!("{module}.rs"));
+    let already_exists = path.exists();
+    let existing = if already_exists {
+        fs::read_to_string(&path)?
     } else {
-        let content = format!(
-            r#"use quasar_lang::prelude::*;
+        "use quasar_lang::prelude::*;\n".to_string()
+    };
+    fs::write(&path, format!("{existing}\n{}", item(&existing)))?;
 
-#[error_code]
-pub enum {pascal} {{
-    Unknown,
-}}
-"#
-        );
-        fs::write(&errors_path, content)?;
-    }
-
-    wire_module("errors")?;
+    wire_module(module)?;
     println!(
-        "  {} src/errors.rs ({})",
+        "  {} src/{module}.rs ({pascal})",
         style::success(if already_exists { "updated" } else { "created" }),
-        pascal,
     );
 
     Ok(())

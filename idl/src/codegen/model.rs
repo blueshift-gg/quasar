@@ -1,5 +1,5 @@
 use {
-    crate::types::{Idl, IdlPdaSeed, IdlResolver, IdlType},
+    crate::types::{Idl, IdlArg, IdlCodec, IdlInstruction, IdlPdaSeed, IdlResolver, IdlType},
     quasar_schema::{camel_to_pascal, camel_to_snake, snake_to_pascal},
 };
 
@@ -170,6 +170,113 @@ pub fn type_has_public_key(ty: &IdlType) -> bool {
         IdlType::Array { array } => type_has_public_key(&array.0),
         _ => false,
     }
+}
+
+/// The primitive behind one of the runtime's `Pod*` integer wrappers.
+pub(super) fn builtin_defined_primitive(name: &str) -> Option<&'static str> {
+    match name {
+        "PodBool" => Some("bool"),
+        "PodU8" => Some("u8"),
+        "PodI8" => Some("i8"),
+        "PodU16" => Some("u16"),
+        "PodI16" => Some("i16"),
+        "PodU32" => Some("u32"),
+        "PodI32" => Some("i32"),
+        "PodU64" => Some("u64"),
+        "PodI64" => Some("i64"),
+        "PodU128" => Some("u128"),
+        "PodI128" => Some("i128"),
+        _ => None,
+    }
+}
+
+pub(super) fn is_string_type(ty: &IdlType) -> bool {
+    matches!(ty, IdlType::Primitive(p) if p == "string")
+}
+
+/// The string or vec directly inside an option.
+pub(super) fn optional_dynamic_inner(ty: &IdlType) -> Option<&IdlType> {
+    match ty {
+        IdlType::Option { option }
+            if is_string_type(option) || matches!(**option, IdlType::Vec { .. }) =>
+        {
+            Some(option)
+        }
+        _ => None,
+    }
+}
+
+/// The string or vec at the bottom of any nesting of options.
+pub(super) fn dynamic_payload_type(ty: &IdlType) -> Option<&IdlType> {
+    match ty {
+        IdlType::Primitive(p) if p == "string" => Some(ty),
+        IdlType::Vec { .. } => Some(ty),
+        IdlType::Option { option } => dynamic_payload_type(option),
+        _ => None,
+    }
+}
+
+pub(super) fn is_optional_dynamic(ty: &IdlType) -> bool {
+    matches!(ty, IdlType::Option { option } if dynamic_payload_type(option).is_some())
+}
+
+/// Returns `true` if the arg is a top-level dynamic type (string with codec or
+/// Vec with codec). These require compact 3-phase encoding at the instruction
+/// level.
+pub(super) fn is_direct_dynamic(arg: &IdlArg) -> bool {
+    arg.codec.is_some() && dynamic_payload_type(&arg.ty).is_some()
+}
+
+pub(super) fn arg_prefix_bytes(arg: &IdlArg) -> usize {
+    arg.codec.as_ref().map_or(2, IdlCodec::prefix_bytes)
+}
+
+/// An account field used as a PDA seed, which the caller passes as an input.
+pub(super) struct AccountFieldSeedInput {
+    pub(super) path: String,
+    pub(super) field: String,
+    pub(super) ty: IdlType,
+}
+
+pub(super) fn account_field_seed_inputs(
+    ix: &IdlInstruction,
+    idl: &Idl,
+) -> Vec<AccountFieldSeedInput> {
+    let mut inputs: Vec<AccountFieldSeedInput> = Vec::new();
+    for acc in &ix.accounts {
+        let IdlResolver::Pda { seeds, .. } = &acc.resolver else {
+            continue;
+        };
+        for seed in seeds {
+            let IdlPdaSeed::AccountField { path, account, field } = seed else {
+                continue;
+            };
+            if inputs.iter().any(|input| input.path == *path && input.field == *field) {
+                continue;
+            }
+            if let Some(ty) = account_field_type(idl, account, field) {
+                inputs.push(AccountFieldSeedInput { path: path.clone(), field: field.clone(), ty });
+            }
+        }
+    }
+    inputs
+}
+
+/// Resolve a dotted `field` path starting from the type named `account`.
+pub(super) fn account_field_type(idl: &Idl, account: &str, field: &str) -> Option<IdlType> {
+    let mut current_account = account;
+    let mut field_ty = None;
+
+    for segment in field.split('.') {
+        let type_def = idl.types.iter().find(|ty| ty.name == current_account)?;
+        let field_def = type_def.fields.iter().find(|f| f.name == segment)?;
+        field_ty = Some(&field_def.ty);
+        if let IdlType::Defined { defined } = &field_def.ty {
+            current_account = &defined.name;
+        }
+    }
+
+    field_ty.cloned()
 }
 
 pub fn python_field_path(path: &str) -> String {

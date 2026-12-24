@@ -9,10 +9,7 @@ pub(super) fn maybe_initialize_git_repo(name: &str, git_setup: GitSetup) {
     }
 
     let root = Path::new(name);
-    let already_git =
-        if name == "." { Path::new(".git").exists() } else { root.join(".git").exists() };
-
-    if !already_git {
+    if !root.join(".git").exists() {
         let _ = initialize_git_repo(git_setup, |args| run_git(root, args));
     }
 }
@@ -29,12 +26,7 @@ fn initialize_git_repo(git_setup: GitSetup, mut git: impl FnMut(&[&str]) -> bool
 }
 
 fn run_git(root: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .status()
-        .ok()
-        .is_some_and(|status| status.success())
+    Command::new("git").args(args).current_dir(root).status().is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]

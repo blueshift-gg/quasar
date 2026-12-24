@@ -20,7 +20,7 @@ use {
         fs,
         path::{Path, PathBuf},
         process::{Command, ExitStatus, Output, Stdio},
-        time::Instant,
+        time::{Duration, Instant},
     },
 };
 
@@ -39,6 +39,77 @@ fn solana_build_command(toolchain: &ToolchainConfig) -> Command {
         toolchain.arch.as_deref().unwrap_or("v3"),
     ]);
     cmd
+}
+
+/// Check that the configured toolchain is usable, then return the command that
+/// builds the program crate with it.
+fn build_command(
+    config: &QuasarConfig,
+    crate_root: &Path,
+    debug: bool,
+    features: Option<&str>,
+    sp: &indicatif::ProgressBar,
+) -> Result<Command, CliError> {
+    let mut cmd = if config.is_solana_toolchain() {
+        toolchain::check_build_sbf().map_err(|e| {
+            sp.finish_and_clear();
+            CliError::message(e)
+        })?;
+        ensure_lockfile(sp)?;
+
+        let mut cmd = solana_build_command(&config.toolchain);
+        if debug {
+            cmd.arg("--debug");
+        }
+        cmd
+    } else {
+        if !toolchain::has_sbpf_linker() {
+            sp.finish_and_clear();
+            return Err(missing_sbpf_linker());
+        }
+
+        let mut cmd = Command::new("cargo");
+        if debug {
+            // CARGO_ENCODED_RUSTFLAGS (0x1f-separated) overrides the config
+            // file, so its flags have to be repeated.
+            let mut flags = read_target_rustflags();
+            flags.extend(["-C", "link-arg=--btf", "-C", "debuginfo=2"].map(str::to_owned));
+            cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+        }
+        cmd.args(["+nightly", "build-bpf"]);
+        cmd
+    };
+
+    // In a workspace, scope the build to the program crate so we don't try
+    // to compile CLIs, test suites, or other members for the BPF target.
+    let manifest = crate_root.join("Cargo.toml");
+    if manifest.exists() && crate_root != Path::new(".") {
+        cmd.args(["--manifest-path", &manifest.to_string_lossy()]);
+    }
+    if let Some(f) = features {
+        cmd.args(["--features", f]);
+    }
+    Ok(cmd)
+}
+
+/// Where the upstream toolchain leaves the program.
+fn upstream_so(program: &str) -> PathBuf {
+    Path::new("target/bpfel-unknown-none/release").join(format!("lib{program}.so"))
+}
+
+fn copy_so(src: &Path, dest: &Path) -> CliResult {
+    fs::copy(src, dest).map_err(|e| {
+        eprintln!("  {}", style::fail(&format!("failed to copy {}: {e}", src.display())));
+        e
+    })?;
+    Ok(())
+}
+
+fn build_failure(output: &Output, elapsed: Duration) -> CliError {
+    CliError::process_failure(
+        format_build_errors(&String::from_utf8_lossy(&output.stderr), elapsed),
+        output.status.code().unwrap_or(1),
+    )
 }
 
 pub fn run(debug: bool, verbose: bool, watch: bool, features: Option<String>) -> CliResult {
@@ -69,168 +140,66 @@ fn run_once(debug: bool, verbose: bool, features: Option<&str>) -> CliResult {
     }
     let sp = if verbose { indicatif::ProgressBar::hidden() } else { style::spinner("Building...") };
 
-    if config.is_solana_toolchain() {
-        toolchain::check_build_sbf().map_err(|e| {
-            sp.finish_and_clear();
-            CliError::message(e)
-        })?;
-        ensure_lockfile(&sp)?;
-    }
-
-    // In a workspace, scope the build to the program crate so we don't try
-    // to compile CLIs, test suites, or other members for the BPF target.
-    let manifest = crate_root.join("Cargo.toml");
-    let scoped = manifest.exists() && crate_root != Path::new(".");
-
-    let output = if config.is_solana_toolchain() {
-        let mut cmd = solana_build_command(&config.toolchain);
-        if scoped {
-            cmd.args(["--manifest-path", &manifest.to_string_lossy()]);
-        }
-        if debug {
-            cmd.arg("--debug");
-        }
-        if let Some(f) = features {
-            cmd.args(["--features", f]);
-        }
-        run_build_command(&mut cmd, verbose)
-    } else {
-        if !toolchain::has_sbpf_linker() {
-            sp.finish_and_clear();
-            return Err(missing_sbpf_linker());
-        }
-
-        let mut cmd = Command::new("cargo");
-        if debug {
-            let mut flags = read_target_rustflags();
-            flags.extend(["-C", "link-arg=--btf", "-C", "debuginfo=2"].map(str::to_owned));
-            cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
-        }
-        cmd.args(["+nightly", "build-bpf"]);
-        if scoped {
-            cmd.args(["--manifest-path", &manifest.to_string_lossy()]);
-        }
-        if let Some(f) = features {
-            cmd.args(["--features", f]);
-        }
-        run_build_command(&mut cmd, verbose)
-    };
+    let mut cmd = build_command(&config, &crate_root, debug, features, &sp)?;
+    let output = run_build_command(&mut cmd, verbose);
 
     sp.finish_and_clear();
     progress.clear();
 
-    match output {
-        Ok(BuildResult::Captured(o)) if o.status.success() => {
-            let elapsed = start.elapsed();
-
-            if !config.is_solana_toolchain() {
-                let program = config.module_name();
-                let src = PathBuf::from("target")
-                    .join("bpfel-unknown-none")
-                    .join("release")
-                    .join(format!("lib{program}.so"));
-                let dest_dir = PathBuf::from("target").join("deploy");
-                fs::create_dir_all(&dest_dir)?;
-                let dest = dest_dir.join(format!("lib{program}.so"));
-                fs::copy(&src, &dest).map_err(|e| {
-                    eprintln!(
-                        "  {}",
-                        style::fail(&format!("failed to copy {}: {e}", src.display()))
-                    );
-                    e
-                })?;
-            }
-
-            // Show warnings even on success
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let warnings = extract_warnings(&stderr);
-            if !warnings.is_empty() {
-                eprintln!();
-                for line in &warnings {
-                    eprintln!("  {line}");
-                }
-            }
-
-            let so_path = utils::find_so(&config, false);
-            let size_info = so_path
-                .and_then(|p| {
-                    let meta = fs::metadata(&p).ok()?;
-                    let new_size = meta.len();
-                    let delta = size_delta(&p, new_size);
-                    save_last_size(&p, new_size);
-                    Some(format!(" ({}{delta})", style::dim(&style::human_size(new_size))))
-                })
-                .unwrap_or_default();
-
-            println!(
-                "  {}",
-                style::success(&format!(
-                    "Build complete in {}{size_info}",
-                    style::bold(&style::human_duration(elapsed))
-                ))
-            );
-            Ok(())
+    let elapsed = start.elapsed();
+    let result =
+        output.map_err(|e| CliError::message(format!("failed to run build command: {e}")))?;
+    match &result {
+        BuildResult::Captured(o) if !o.status.success() => return Err(build_failure(o, elapsed)),
+        BuildResult::Streamed(status) if !status.success() => {
+            return Err(CliError::process_failure(
+                format!("build failed after {}", style::human_duration(elapsed)),
+                status.code().unwrap_or(1),
+            ));
         }
-        Ok(BuildResult::Captured(o)) => {
-            let elapsed = start.elapsed();
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            Err(CliError::process_failure(
-                format_build_errors(&stderr, elapsed),
-                o.status.code().unwrap_or(1),
-            ))
-        }
-        Ok(BuildResult::Streamed(status)) if status.success() => {
-            let elapsed = start.elapsed();
-
-            if !config.is_solana_toolchain() {
-                let program = config.module_name();
-                let src = PathBuf::from("target")
-                    .join("bpfel-unknown-none")
-                    .join("release")
-                    .join(format!("lib{program}.so"));
-                let dest_dir = PathBuf::from("target").join("deploy");
-                fs::create_dir_all(&dest_dir)?;
-                let dest = dest_dir.join(format!("lib{program}.so"));
-                fs::copy(&src, &dest).map_err(|e| {
-                    eprintln!(
-                        "  {}",
-                        style::fail(&format!("failed to copy {}: {e}", src.display()))
-                    );
-                    e
-                })?;
-            }
-
-            let so_path = utils::find_so(&config, false);
-            let size_info = so_path
-                .and_then(|p| {
-                    let meta = fs::metadata(&p).ok()?;
-                    let new_size = meta.len();
-                    let delta = size_delta(&p, new_size);
-                    save_last_size(&p, new_size);
-                    Some(format!(" ({}{delta})", style::dim(&style::human_size(new_size))))
-                })
-                .unwrap_or_default();
-
-            println!(
-                "  {}",
-                style::success(&format!(
-                    "Build complete in {}{size_info}",
-                    style::bold(&style::human_duration(elapsed))
-                ))
-            );
-            Ok(())
-        }
-        Ok(BuildResult::Streamed(status)) => Err(CliError::process_failure(
-            format!("build failed after {}", style::human_duration(start.elapsed())),
-            status.code().unwrap_or(1),
-        )),
-        Err(e) => Err(CliError::message(format!("failed to run build command: {e}"))),
+        _ => {}
     }
+
+    if !config.is_solana_toolchain() {
+        let program = config.module_name();
+        let deploy_dir = Path::new("target/deploy");
+        fs::create_dir_all(deploy_dir)?;
+        copy_so(&upstream_so(&program), &deploy_dir.join(format!("lib{program}.so")))?;
+    }
+
+    // Show warnings even on success
+    if let BuildResult::Captured(o) = &result {
+        let warnings = extract_warnings(&String::from_utf8_lossy(&o.stderr));
+        if !warnings.is_empty() {
+            eprintln!();
+            for line in &warnings {
+                eprintln!("  {line}");
+            }
+        }
+    }
+
+    let size_info = utils::find_so(&config, false)
+        .and_then(|p| {
+            let new_size = fs::metadata(&p).ok()?.len();
+            let delta = size_delta(&p, new_size);
+            save_last_size(&p, new_size);
+            Some(format!(" ({}{delta})", style::dim(&style::human_size(new_size))))
+        })
+        .unwrap_or_default();
+
+    println!(
+        "  {}",
+        style::success(&format!(
+            "Build complete in {}{size_info}",
+            style::bold(&style::human_duration(elapsed))
+        ))
+    );
+    Ok(())
 }
 
 /// Build with debug symbols only (no feature flags) for profiling.
 /// Copies the .so to target/profile/ and returns the path.
-pub fn profile_build() -> Result<PathBuf, crate::error::CliError> {
+pub fn profile_build() -> Result<PathBuf, CliError> {
     let config = QuasarConfig::load()?;
     let clients_path = config.client_path();
     let start = Instant::now();
@@ -241,105 +210,47 @@ pub fn profile_build() -> Result<PathBuf, crate::error::CliError> {
 
     let sp = style::spinner("Profile build...");
 
-    if config.is_solana_toolchain() {
-        toolchain::check_build_sbf().map_err(|e| {
-            sp.finish_and_clear();
-            CliError::message(e)
-        })?;
-        ensure_lockfile(&sp)?;
-    }
-
-    let manifest = crate_root.join("Cargo.toml");
-    let scoped = manifest.exists() && crate_root != Path::new(".");
-
-    let output = if config.is_solana_toolchain() {
-        let mut cmd = solana_build_command(&config.toolchain);
-        cmd.arg("--debug");
-        if scoped {
-            cmd.args(["--manifest-path", &manifest.to_string_lossy()]);
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()
-    } else {
-        if !toolchain::has_sbpf_linker() {
-            sp.finish_and_clear();
-            return Err(missing_sbpf_linker());
-        }
-
-        // Read existing rustflags from .cargo/config.toml and append debug flags
-        let existing_flags = read_target_rustflags();
-        let mut all_flags = existing_flags;
-        all_flags.extend([
-            "-C".to_string(),
-            "link-arg=--btf".to_string(),
-            "-C".to_string(),
-            "debuginfo=2".to_string(),
-        ]);
-
-        // Use CARGO_ENCODED_RUSTFLAGS (0x1f-separated) which takes priority
-        let encoded = all_flags.join("\x1f");
-        let mut cmd = Command::new("cargo");
-        cmd.env("CARGO_ENCODED_RUSTFLAGS", encoded);
-        cmd.args(["+nightly", "build-bpf"]);
-        if scoped {
-            cmd.args(["--manifest-path", &manifest.to_string_lossy()]);
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()
-    };
+    let output = build_command(&config, &crate_root, true, None, &sp)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
 
     sp.finish_and_clear();
 
-    match output {
-        Ok(o) if o.status.success() => {
-            let elapsed = start.elapsed();
-            let program = config.module_name();
-            let profile_dir = PathBuf::from("target").join("profile");
-            fs::create_dir_all(&profile_dir)?;
-
-            // Find the built .so and copy to target/profile/
-            let src = if config.is_solana_toolchain() {
-                // build-sbf --debug puts it in target/deploy/ or
-                // target/sbf-solana-solana/release/
-                utils::find_so(&config, false).unwrap_or_else(|| {
-                    PathBuf::from("target")
-                        .join("sbf-solana-solana")
-                        .join("release")
-                        .join(format!("{program}.so"))
-                })
-            } else {
-                PathBuf::from("target")
-                    .join("bpfel-unknown-none")
-                    .join("release")
-                    .join(format!("lib{program}.so"))
-            };
-
-            let dest = profile_dir.join(format!("{program}.so"));
-            fs::copy(&src, &dest).map_err(|e| {
-                eprintln!("  {}", style::fail(&format!("failed to copy {}: {e}", src.display())));
-                e
-            })?;
-
-            let size = fs::metadata(&dest).map_or(0, |m| m.len());
-            println!(
-                "  {}",
-                style::success(&format!(
-                    "Profile build in {} ({})",
-                    style::bold(&style::human_duration(elapsed)),
-                    style::dim(&style::human_size(size))
-                ))
-            );
-
-            Ok(dest)
-        }
-        Ok(o) => {
-            let elapsed = start.elapsed();
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            Err(CliError::process_failure(
-                format_build_errors(&stderr, elapsed),
-                o.status.code().unwrap_or(1),
-            ))
-        }
-        Err(e) => Err(CliError::message(format!("failed to run build command: {e}"))),
+    let elapsed = start.elapsed();
+    let output =
+        output.map_err(|e| CliError::message(format!("failed to run build command: {e}")))?;
+    if !output.status.success() {
+        return Err(build_failure(&output, elapsed));
     }
+
+    let program = config.module_name();
+    let profile_dir = Path::new("target/profile");
+    fs::create_dir_all(profile_dir)?;
+
+    let src = if config.is_solana_toolchain() {
+        // build-sbf --debug puts it in target/deploy/ or
+        // target/sbf-solana-solana/release/
+        utils::find_so(&config, false).unwrap_or_else(|| {
+            Path::new("target/sbf-solana-solana/release").join(format!("{program}.so"))
+        })
+    } else {
+        upstream_so(&program)
+    };
+    let dest = profile_dir.join(format!("{program}.so"));
+    copy_so(&src, &dest)?;
+
+    let size = fs::metadata(&dest).map_or(0, |m| m.len());
+    println!(
+        "  {}",
+        style::success(&format!(
+            "Profile build in {} ({})",
+            style::bold(&style::human_duration(elapsed)),
+            style::dim(&style::human_size(size))
+        ))
+    );
+
+    Ok(dest)
 }
 
 fn run_watch(debug: bool, verbose: bool, features: Option<String>) -> ! {

@@ -69,9 +69,8 @@ impl QuasarConfig {
         }
         let contents = std::fs::read_to_string(path)
             .map_err(|e| CliError::message(format!("failed to read {}: {e}", path.display())))?;
-        let config: QuasarConfig = toml::from_str(&contents)
-            .map_err(|e| CliError::message(format!("invalid {}: {e}", path.display())))?;
-        Ok(config)
+        toml::from_str(&contents)
+            .map_err(|e| CliError::message(format!("invalid {}: {e}", path.display())))
     }
 
     pub fn is_solana_toolchain(&self) -> bool {
@@ -124,26 +123,15 @@ impl CommandSpec {
     }
 
     pub fn display(&self) -> String {
-        let mut parts = Vec::with_capacity(self.args.len() + 1);
-        parts.push(self.program.clone());
-        parts.extend(self.args.iter().cloned());
-        shlex::try_join(parts.iter().map(String::as_str)).unwrap_or_else(|_| self.program.clone())
+        shlex::try_join(std::iter::once(&self.program).chain(&self.args).map(String::as_str))
+            .unwrap_or_else(|_| self.program.clone())
     }
 
     pub fn parse(command: &str) -> Result<Self, CliError> {
-        let Some(parts) = shlex::split(command) else {
-            return Err(CliError::message(format!("invalid command syntax: {command}")));
-        };
-        Self::from_parts(parts).map_err(CliError::message)
-    }
-}
-
-impl CommandSpec {
-    fn from_parts(parts: Vec<String>) -> Result<Self, String> {
-        let mut parts = parts.into_iter();
-        let Some(program) = parts.next() else {
-            return Err("command cannot be empty".to_string());
-        };
+        let mut parts = shlex::split(command)
+            .ok_or_else(|| CliError::message(format!("invalid command syntax: {command}")))?
+            .into_iter();
+        let program = parts.next().ok_or_else(|| CliError::message("command cannot be empty"))?;
         Ok(Self { program, args: parts.collect() })
     }
 }

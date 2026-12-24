@@ -187,13 +187,11 @@ pub fn run(cmd: crate::InitCommand) -> CliResult {
 
     // Rust is always generated; TypeScript is also forced on for TS tests.
     let ts_tests = matches!(test_language, TestLanguage::TypeScript);
-    let client_languages: Vec<String> = if skip_prompts {
-        let mut langs = vec!["rust".to_string()];
-        if ts_tests {
-            langs.push("typescript".to_string());
-        }
-        langs
-    } else {
+    let mut client_languages = vec!["rust".to_string()];
+    if ts_tests {
+        client_languages.push("typescript".to_string());
+    }
+    if !skip_prompts {
         // Forced languages shown in prompt text, not selectable
         let mut forced = vec!["Rust"];
         if ts_tests {
@@ -227,15 +225,8 @@ pub fn run(cmd: crate::InitCommand) -> CliResult {
             .items(&display_items)
             .interact()?;
 
-        let mut langs: Vec<String> = vec!["rust".to_string()];
-        if ts_tests {
-            langs.push("typescript".to_string());
-        }
-        for &i in &selected {
-            langs.push(optional[i].1.to_string());
-        }
-        langs
-    };
+        client_languages.extend(selected.iter().map(|&i| optional[i].1.to_string()));
+    }
 
     // Template
     let template_default = template_override

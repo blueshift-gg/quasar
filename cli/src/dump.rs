@@ -98,15 +98,14 @@ pub fn run(elf_path: Option<PathBuf>, function: Option<String>, source: bool) ->
     }
 }
 
-fn find_so() -> Result<PathBuf, crate::error::CliError> {
+fn find_so() -> Result<PathBuf, CliError> {
     let config = QuasarConfig::load()?;
-    match utils::find_so(&config, true) {
-        Some(p) => Ok(p),
-        None => Err(CliError::message(
+    utils::find_so(&config, true).ok_or_else(|| {
+        CliError::message(
             "no .so found in target/deploy/ or target/profile/\n  Run `quasar build` first or \
              pass a path: `quasar dump <path>`",
-        )),
-    }
+        )
+    })
 }
 
 /// Find llvm-objdump in Solana platform-tools (newest version first)
@@ -120,7 +119,7 @@ fn find_objdump() -> Option<PathBuf> {
             let name = path.file_name()?.to_str()?;
             let version = parse_toolchain_version(name)?;
             let objdump = path.join("platform-tools/llvm/bin/llvm-objdump");
-            if objdump.exists() { Some((version, objdump)) } else { None }
+            objdump.exists().then_some((version, objdump))
         })
         // ponytail: reversed `min_by` keeps the first of equal versions, as the stable sort did
         .min_by(|a, b| b.0.cmp(&a.0))
