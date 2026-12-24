@@ -2,7 +2,7 @@ use std::process::Command;
 
 /// Check whether sbpf-linker is reachable on PATH.
 pub fn has_sbpf_linker() -> bool {
-    Command::new("sbpf-linker").arg("--version").output().ok().is_some_and(|o| o.status.success())
+    Command::new("sbpf-linker").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// Check availability. The bundled platform-tools version is a default, not

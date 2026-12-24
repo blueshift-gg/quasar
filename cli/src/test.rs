@@ -71,11 +71,11 @@ fn run_typescript_tests(
     let install_cmd = ts.map_or(&default_install, |t| &t.install);
     let test_cmd = ts.map_or(&default_test, |t| &t.test);
 
-    if !std::path::Path::new("node_modules").exists() {
-        run_command(install_cmd, verbose)?;
+    if !Path::new("node_modules").exists() {
+        run_command(install_cmd, &install_cmd.args, verbose)?;
     }
 
-    run_test_cmd(test_cmd, filter, show_output, verbose)
+    run_command(test_cmd, &test_command_args(test_cmd, filter, show_output), verbose)
 }
 
 fn run_rust_tests(
@@ -87,50 +87,22 @@ fn run_rust_tests(
     let default_test = CommandSpec::new("cargo", ["test", "tests::"]);
     let test_cmd = config.testing.rust.as_ref().map_or(&default_test, |r| &r.test);
 
-    run_test_cmd(test_cmd, filter, show_output, verbose)
+    run_command(test_cmd, &test_command_args(test_cmd, filter, show_output), verbose)
 }
 
-fn run_command(command: &CommandSpec, verbose: bool) -> CliResult {
+fn run_command(command: &CommandSpec, args: &[String], verbose: bool) -> CliResult {
     eprintln!("  {}", style::step(&format!("Running {}...", command.display())));
     if verbose {
         eprintln!("  {}", style::dim(&format!("$ {}", command.display())));
     }
 
-    let status = Command::new(&command.program).args(&command.args).status();
-
-    match status {
+    match Command::new(&command.program).args(args).status() {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(CliError::process_failure(
             format!("{} failed", command.display()),
             s.code().unwrap_or(1),
         )),
         Err(e) => Err(CliError::message(format!("failed to run {}: {e}", command.display()))),
-    }
-}
-
-fn run_test_cmd(
-    test_cmd: &CommandSpec,
-    filter: Option<&str>,
-    show_output: bool,
-    verbose: bool,
-) -> CliResult {
-    let mut cmd = Command::new(&test_cmd.program);
-    cmd.args(test_command_args(test_cmd, filter, show_output));
-
-    eprintln!("  {}", style::step(&format!("Running {}...", test_cmd.display())));
-    if verbose {
-        eprintln!("  {}", style::dim(&format!("$ {}", test_cmd.display())));
-    }
-
-    let status = cmd.status();
-
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(CliError::process_failure(
-            format!("{} failed", test_cmd.display()),
-            s.code().unwrap_or(1),
-        )),
-        Err(e) => Err(CliError::message(format!("failed to run {}: {e}", test_cmd.display()))),
     }
 }
 

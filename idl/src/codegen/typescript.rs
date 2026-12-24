@@ -1,8 +1,11 @@
 use {
-    super::model::ProgramModel,
+    super::model::{
+        ProgramModel, account_field_type, builtin_defined_primitive, is_string_type,
+        optional_dynamic_inner,
+    },
     crate::types::{
-        AccountFlag, Idl, IdlAccountDef, IdlArg, IdlCodec, IdlFieldDef, IdlInstruction, IdlPdaSeed,
-        IdlResolver, IdlType, ScalarRepr,
+        Idl, IdlAccountDef, IdlArg, IdlCodec, IdlFieldDef, IdlInstruction, IdlPdaSeed, IdlResolver,
+        IdlType, ScalarRepr,
     },
     quasar_schema::{
         snake_to_pascal, to_camel_case, to_screaming_snake as pascal_to_screaming_snake,
@@ -27,27 +30,6 @@ pub fn client_dependency_version(target: TsTarget) -> &'static str {
     match target {
         TsTarget::Web3js => SOLANA_WEB3JS_VERSION,
         TsTarget::Kit => SOLANA_KIT_VERSION,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum InlinePdaTarget<'a> {
-    Web3js { program_expr: &'a str },
-    Kit { program_expr: &'a str },
-}
-
-impl<'a> InlinePdaTarget<'a> {
-    fn target(self) -> TsTarget {
-        match self {
-            Self::Web3js { .. } => TsTarget::Web3js,
-            Self::Kit { .. } => TsTarget::Kit,
-        }
-    }
-
-    fn program_expr(self) -> &'a str {
-        match self {
-            Self::Web3js { program_expr } | Self::Kit { program_expr } => program_expr,
-        }
     }
 }
 
@@ -230,14 +212,10 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
 
     // === Constants ===
     out.push_str("/* Constants */\n");
-    match target {
-        TsTarget::Web3js => {
-            // Program address is a public readonly on the client class
-        }
-        TsTarget::Kit => {
-            writeln!(out, "export const PROGRAM_ADDRESS = address(\"{}\");", idl.address)
-                .expect("write to String");
-        }
+    // On Web3js the program address is a public readonly on the client class.
+    if target == TsTarget::Kit {
+        writeln!(out, "export const PROGRAM_ADDRESS = address(\"{}\");", idl.address)
+            .expect("write to String");
     }
 
     // Account discriminators
@@ -311,15 +289,11 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
 
         writeln!(out, "export interface {pascal}InstructionInput {{").expect("write to String");
 
-        if !user_accs.is_empty() {
-            for acc in &user_accs {
-                writeln!(out, "  {}: Address;", acc.name).expect("write to String");
-            }
+        for acc in &user_accs {
+            writeln!(out, "  {}: Address;", acc.name).expect("write to String");
         }
-        if !ix.args.is_empty() {
-            for arg in &ix.args {
-                writeln!(out, "  {}: {};", arg.name, ts_type(&arg.ty)).expect("write to String");
-            }
+        for arg in &ix.args {
+            writeln!(out, "  {}: {};", arg.name, ts_type(&arg.ty)).expect("write to String");
         }
 
         if has_remaining {
@@ -347,14 +321,14 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
     }
     for type_def in &idl.types {
         let name = &type_def.name;
-        let fields = &type_def.fields;
+        let fields = field_members(&type_def.fields);
 
-        if has_dynamic_field_defs(fields) {
-            emit_compact_type_codec(&mut out, name, fields, target);
+        if fields.iter().any(Member::is_dynamic) {
+            emit_compact_type_codec(&mut out, name, &fields, target);
         } else {
             writeln!(out, "export const {name}Codec = getStructCodec([").expect("write to String");
-            for field in fields {
-                writeln!(out, "  [\"{}\", {}],", field.name, ts_codec_for_field_def(field, target))
+            for field in &fields {
+                writeln!(out, "  [\"{}\", {}],", field.name, field.ts_codec(target))
                     .expect("write to String");
             }
             out.push_str("]);\n\n");
@@ -431,7 +405,7 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
 
     // === Client class ===
     out.push_str("/* Client */\n");
-    let class_name = format!("{}Client", snake_to_pascal(&model.identity.program_name));
+    let class_name = client_class_name(idl);
     writeln!(out, "export class {class_name} {{").expect("write to String");
 
     if target == TsTarget::Web3js {
@@ -494,32 +468,29 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
                 writeln!(out, "      return {{ type: ProgramInstruction.{pascal} }};")
                     .expect("write to String");
             } else {
-                let has_dyn = ix.args.iter().any(is_arg_dynamic);
                 writeln!(out, "    if (matchDisc(data, {const_name})) {{")
                     .expect("write to String");
 
-                if !has_dyn {
-                    // Fixed-only: use getStructCodec
-                    out.push_str("      const argsCodec = getStructCodec([\n");
-                    for arg in &ix.args {
-                        writeln!(
-                            out,
-                            "        [\"{}\", {}],",
-                            arg.name,
-                            ts_codec_for_arg(arg, target)
-                        )
+                let args = arg_members(&ix.args);
+                if args.iter().any(Member::is_dynamic) {
+                    // Compact decode: [disc][fixed][prefixes][data]
+                    writeln!(out, "      let offset = {const_name}.length;")
                         .expect("write to String");
-                    }
-                    out.push_str("      ]);\n");
+                    let decoded = emit_compact_decoding(&mut out, &args, "      ", target);
+                    writeln!(
+                        out,
+                        "      return {{ type: ProgramInstruction.{pascal}, args: {{ {decoded} }} \
+                         }};"
+                    )
+                    .expect("write to String");
+                } else {
+                    emit_struct_codec(&mut out, "argsCodec", &args, "      ", target);
                     writeln!(
                         out,
                         "      return {{ type: ProgramInstruction.{pascal}, args: \
                          argsCodec.decode(data.slice({const_name}.length)) }};"
                     )
                     .expect("write to String");
-                } else {
-                    // Compact decode: [disc][fixed][prefixes][data]
-                    emit_compact_decode(&mut out, ix, &const_name, &pascal, target);
                 }
                 out.push_str("    }\n");
             }
@@ -528,15 +499,7 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
         out.push_str("  }\n");
     }
 
-    match target {
-        TsTarget::Web3js => generate_instruction_builders_web3js(
-            &mut out,
-            idl,
-            &exportable_pda_helpers,
-            &model.identity.program_name,
-        ),
-        TsTarget::Kit => generate_instruction_builders_kit(&mut out, idl, &exportable_pda_helpers),
-    }
+    emit_instruction_builders(&mut out, idl, &exportable_pda_helpers, target);
 
     out.push_str("}\n\n");
 
@@ -545,7 +508,7 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
     }
 
     if !pdas.is_empty() {
-        emit_pda_helpers(&mut out, &pdas, target, &model.identity.program_name);
+        emit_pda_helpers(&mut out, &pdas, target, &class_name);
     }
 
     // === Errors ===
@@ -574,6 +537,10 @@ fn generate_ts(idl: &Idl, target: TsTarget) -> String {
     }
 
     out
+}
+
+fn client_class_name(idl: &Idl) -> String {
+    format!("{}Client", snake_to_pascal(&idl.name))
 }
 
 fn emit_kit_program_plugin(
@@ -659,7 +626,7 @@ fn eligible_plugin_accounts(idl: &Idl) -> Vec<&IdlAccountDef> {
             idl.types
                 .iter()
                 .find(|ty| ty.name == account.name)
-                .is_some_and(|ty| !has_dynamic_field_defs(&ty.fields))
+                .is_some_and(|ty| !field_members(&ty.fields).iter().any(Member::is_dynamic))
         })
         .collect()
 }
@@ -682,33 +649,30 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-fn generate_instruction_builders_web3js(
+fn emit_instruction_builders(
     out: &mut String,
     idl: &Idl,
     exportable_pda_helpers: &HashMap<String, String>,
-    program_name: &str,
+    target: TsTarget,
 ) {
-    let class_name = format!("{}Client", snake_to_pascal(program_name));
+    let class_name = client_class_name(idl);
+    let (instruction_type, address_ctor) = match target {
+        TsTarget::Web3js => ("TransactionInstruction", "new Address"),
+        TsTarget::Kit => ("Instruction", "address"),
+    };
+
     for ix in &idl.instructions {
         let has_remaining = ix.remaining_accounts.is_some();
         out.push('\n');
         let pascal = snake_to_pascal(&ix.name);
         let arg_types = instruction_arg_types(ix);
 
-        let mut user_accs = Vec::new();
-        let mut has_non_input_accounts = false;
-        for acc in &ix.accounts {
-            if matches!(acc.resolver, IdlResolver::Input {}) {
-                user_accs.push(acc);
-            } else {
-                has_non_input_accounts = true;
-            }
-        }
-
-        let input_account_names: HashSet<&str> =
-            user_accs.iter().map(|a| a.name.as_str()).collect();
-        let ix_needs_account_resolver = instruction_has_account_field_pda_seeds(ix);
-        let ix_has_pdas = ix.accounts.iter().any(|a| matches!(a.resolver, IdlResolver::Pda { .. }));
+        let input_account_names: HashSet<&str> = ix
+            .accounts
+            .iter()
+            .filter(|a| matches!(a.resolver, IdlResolver::Input {}))
+            .map(|a| a.name.as_str())
+            .collect();
 
         let account_expr = |name: &str| {
             if input_account_names.contains(name) {
@@ -720,18 +684,18 @@ fn generate_instruction_builders_web3js(
 
         // Method signature
         let mut method_params = Vec::new();
-        if !user_accs.is_empty() || !ix.args.is_empty() || has_remaining {
+        if !input_account_names.is_empty() || !ix.args.is_empty() || has_remaining {
             method_params.push(format!("input: {pascal}InstructionInput"));
         }
-        if ix_needs_account_resolver {
+        if instruction_has_account_field_pda_seeds(ix) {
             method_params.push("resolver: AccountDataResolver".to_string());
         }
-        let ix_needs_async = ix_needs_account_resolver || ix_has_pdas;
-        let async_kw = if ix_needs_async { "async " } else { "" };
-        let return_type = if ix_needs_async {
-            "Promise<TransactionInstruction>"
+        // Deriving a PDA is async in both libraries.
+        let has_pdas = ix.accounts.iter().any(|a| matches!(a.resolver, IdlResolver::Pda { .. }));
+        let (async_kw, return_type) = if has_pdas {
+            ("async ", format!("Promise<{instruction_type}>"))
         } else {
-            "TransactionInstruction"
+            ("", instruction_type.to_string())
         };
         writeln!(
             out,
@@ -740,14 +704,14 @@ fn generate_instruction_builders_web3js(
         )
         .expect("write to String");
 
-        if has_non_input_accounts {
+        if ix.accounts.iter().any(|a| !matches!(a.resolver, IdlResolver::Input {})) {
             out.push_str("    const accountsMap: Record<string, Address> = {};\n");
         }
 
         // Derive fixed-address accounts
         for acc in &ix.accounts {
             if let IdlResolver::Const { address } = &acc.resolver {
-                writeln!(out, "    accountsMap[\"{}\"] = new Address(\"{}\");", acc.name, address)
+                writeln!(out, "    accountsMap[\"{}\"] = {address_ctor}(\"{address}\");", acc.name)
                     .expect("write to String");
             }
         }
@@ -770,9 +734,7 @@ fn generate_instruction_builders_web3js(
                         &acc.name,
                         seeds,
                         idl,
-                        InlinePdaTarget::Web3js {
-                            program_expr: &format!("{class_name}.programId"),
-                        },
+                        target,
                         &arg_types,
                         &account_expr,
                     );
@@ -782,858 +744,373 @@ fn generate_instruction_builders_web3js(
 
         // Encode instruction data
         let disc_str = super::format_disc_decimal(&ix.discriminator);
-        let has_dyn = ix.args.iter().any(is_arg_dynamic);
-        if ix.args.is_empty() {
+        let args = arg_members(&ix.args);
+        if args.is_empty() {
             writeln!(out, "    const data = Uint8Array.from([{disc_str}]);")
                 .expect("write to String");
-        } else if !has_dyn {
-            // Fixed-only: use getStructCodec
-            out.push_str("    const argsCodec = getStructCodec([\n");
-            for arg in &ix.args {
-                writeln!(
-                    out,
-                    "      [\"{}\", {}],",
-                    arg.name,
-                    ts_codec_for_arg(arg, TsTarget::Web3js)
-                )
-                .expect("write to String");
-            }
-            out.push_str("    ]);\n");
-            let arg_names: Vec<String> =
-                ix.args.iter().map(|a| format!("{}: input.{}", a.name, a.name)).collect();
+        } else if !args.iter().any(Member::is_dynamic) {
+            emit_struct_codec(out, "argsCodec", &args, "    ", target);
             writeln!(
                 out,
-                "    const data = Uint8Array.from([{}, ...argsCodec.encode({{ {} }})]);",
-                disc_str,
-                arg_names.join(", ")
+                "    const data = Uint8Array.from([{disc_str}, ...argsCodec.encode({{ {} }})]);",
+                copy_members(&args, "input")
             )
             .expect("write to String");
         } else {
             // Compact layout: [disc][fixed fields][all prefixes][all dynamic data]
-            emit_compact_encoding(out, ix, &disc_str, TsTarget::Web3js, "Uint8Array.from");
-        }
-
-        // Return TransactionInstruction
-        out.push_str("    return new TransactionInstruction({\n");
-        writeln!(out, "      programId: {class_name}.programId,").expect("write to String");
-        if !ix.accounts.is_empty() || has_remaining {
-            out.push_str("      keys: [\n");
-            for acc in &ix.accounts {
-                let pubkey_expr = account_expr(&acc.name);
-                let is_signer = matches!(acc.signer, AccountFlag::Fixed(true));
-                let is_writable = matches!(acc.writable, AccountFlag::Fixed(true));
-                writeln!(
-                    out,
-                    "        {{ pubkey: {pubkey_expr}, isSigner: {is_signer}, isWritable: {is_writable} }},"
-                )
+            writeln!(out, "    const disc = new Uint8Array([{disc_str}]);")
                 .expect("write to String");
-            }
-            if has_remaining {
-                out.push_str("        ...(input.remainingAccounts ?? []),\n");
-            }
-            out.push_str("      ],\n");
-        } else {
-            out.push_str("      keys: [],\n");
-        }
-        out.push_str("      data,\n");
-        out.push_str("    });\n");
-        out.push_str("  }\n");
-    }
-}
-
-fn generate_instruction_builders_kit(
-    out: &mut String,
-    idl: &Idl,
-    exportable_pda_helpers: &HashMap<String, String>,
-) {
-    for ix in &idl.instructions {
-        let has_remaining = ix.remaining_accounts.is_some();
-        out.push('\n');
-        let pascal = snake_to_pascal(&ix.name);
-        let arg_types = instruction_arg_types(ix);
-
-        let mut user_accs = Vec::new();
-        let mut has_non_input_accounts = false;
-        for acc in &ix.accounts {
-            if matches!(acc.resolver, IdlResolver::Input {}) {
-                user_accs.push(acc);
-            } else {
-                has_non_input_accounts = true;
-            }
+            let parts = emit_compact_encoding(out, &args, "input", target);
+            writeln!(out, "    const data = Uint8Array.from([...disc, {parts}]);")
+                .expect("write to String");
         }
 
-        let input_account_names: HashSet<&str> =
-            user_accs.iter().map(|a| a.name.as_str()).collect();
-        let ix_needs_account_resolver = instruction_has_account_field_pda_seeds(ix);
-
-        let account_expr = |name: &str| {
-            if input_account_names.contains(name) {
-                format!("input.{name}")
-            } else {
-                format!("accountsMap[\"{name}\"]")
-            }
-        };
-
-        // Check if this instruction has any PDAs (requires async)
-        let ix_has_pdas = ix.accounts.iter().any(|a| matches!(a.resolver, IdlResolver::Pda { .. }));
-
-        // Method signature
-        let mut method_params = Vec::new();
-        if !user_accs.is_empty() || !ix.args.is_empty() || has_remaining {
-            method_params.push(format!("input: {pascal}InstructionInput"));
-        }
-        if ix_needs_account_resolver {
-            method_params.push("resolver: AccountDataResolver".to_string());
-        }
-        let return_type = if ix_has_pdas { "Promise<Instruction>" } else { "Instruction" };
-        let async_kw = if ix_has_pdas { "async " } else { "" };
-        writeln!(
-            out,
-            "  {async_kw}create{pascal}Instruction({}): {return_type} {{",
-            method_params.join(", ")
-        )
-        .expect("write to String");
-
-        if has_non_input_accounts {
-            out.push_str("    const accountsMap: Record<string, Address> = {};\n");
-        }
-
-        // Derive fixed-address accounts
-        for acc in &ix.accounts {
-            if let IdlResolver::Const { address } = &acc.resolver {
-                writeln!(out, "    accountsMap[\"{}\"] = address(\"{}\");", acc.name, address)
-                    .expect("write to String");
-            }
-        }
-
-        // Derive PDA accounts (async in kit)
-        for acc in &ix.accounts {
-            if let IdlResolver::Pda { seeds, .. } = &acc.resolver {
-                if let Some(helper_name) = exportable_pda_helpers.get(&format!("{seeds:?}")) {
-                    let args = helper_call_args(seeds, &account_expr);
-                    writeln!(
-                        out,
-                        "    accountsMap[\"{}\"] = await {}({});",
-                        acc.name, helper_name, args
-                    )
-                    .expect("write to String");
+        match target {
+            TsTarget::Web3js => {
+                out.push_str("    return new TransactionInstruction({\n");
+                writeln!(out, "      programId: {class_name}.programId,").expect("write to String");
+                if !ix.accounts.is_empty() || has_remaining {
+                    out.push_str("      keys: [\n");
+                    for acc in &ix.accounts {
+                        writeln!(
+                            out,
+                            "        {{ pubkey: {}, isSigner: {}, isWritable: {} }},",
+                            account_expr(&acc.name),
+                            acc.signer.is_true(),
+                            acc.writable.is_true()
+                        )
+                        .expect("write to String");
+                    }
+                    if has_remaining {
+                        out.push_str("        ...(input.remainingAccounts ?? []),\n");
+                    }
+                    out.push_str("      ],\n");
                 } else {
-                    emit_account_field_seed_resolvers(out, seeds, idl, &account_expr);
-                    emit_inline_pda_derivation(
-                        out,
-                        &acc.name,
-                        seeds,
-                        idl,
-                        InlinePdaTarget::Kit { program_expr: "PROGRAM_ADDRESS" },
-                        &arg_types,
-                        &account_expr,
-                    );
+                    out.push_str("      keys: [],\n");
                 }
+                out.push_str("      data,\n");
+                out.push_str("    });\n");
+            }
+            TsTarget::Kit => {
+                out.push_str("    return {\n");
+                out.push_str("      programAddress: PROGRAM_ADDRESS,\n");
+                if !ix.accounts.is_empty() || has_remaining {
+                    out.push_str("      accounts: [\n");
+                    for acc in &ix.accounts {
+                        writeln!(
+                            out,
+                            "        {{ address: {}, role: {} }},",
+                            account_expr(&acc.name),
+                            account_role(acc.signer.is_true(), acc.writable.is_true())
+                        )
+                        .expect("write to String");
+                    }
+                    if has_remaining {
+                        out.push_str("        ...(input.remainingAccounts ?? []),\n");
+                    }
+                    out.push_str("      ],\n");
+                }
+                out.push_str("      data,\n");
+                out.push_str("    };\n");
             }
         }
-
-        // Encode instruction data
-        let disc_str = super::format_disc_decimal(&ix.discriminator);
-        let has_dyn = ix.args.iter().any(is_arg_dynamic);
-        if ix.args.is_empty() {
-            writeln!(out, "    const data = Uint8Array.from([{disc_str}]);")
-                .expect("write to String");
-        } else if !has_dyn {
-            // Fixed-only: use getStructCodec
-            out.push_str("    const argsCodec = getStructCodec([\n");
-            for arg in &ix.args {
-                writeln!(
-                    out,
-                    "      [\"{}\", {}],",
-                    arg.name,
-                    ts_codec_for_arg(arg, TsTarget::Kit)
-                )
-                .expect("write to String");
-            }
-            out.push_str("    ]);\n");
-            let arg_names: Vec<String> =
-                ix.args.iter().map(|a| format!("{}: input.{}", a.name, a.name)).collect();
-            writeln!(
-                out,
-                "    const data = Uint8Array.from([{}, ...argsCodec.encode({{ {} }})]);",
-                disc_str,
-                arg_names.join(", ")
-            )
-            .expect("write to String");
-        } else {
-            // Compact layout: [disc][fixed fields][all prefixes][all dynamic data]
-            emit_compact_encoding(out, ix, &disc_str, TsTarget::Kit, "Uint8Array.from");
-        }
-
-        // Return Instruction
-        out.push_str("    return {\n");
-        out.push_str("      programAddress: PROGRAM_ADDRESS,\n");
-        if !ix.accounts.is_empty() || has_remaining {
-            out.push_str("      accounts: [\n");
-            for acc in &ix.accounts {
-                let addr_expr = account_expr(&acc.name);
-                let is_signer = matches!(acc.signer, AccountFlag::Fixed(true));
-                let is_writable = matches!(acc.writable, AccountFlag::Fixed(true));
-                let role = account_role(is_signer, is_writable);
-                writeln!(out, "        {{ address: {addr_expr}, role: {role} }},")
-                    .expect("write to String");
-            }
-            if has_remaining {
-                out.push_str("        ...(input.remainingAccounts ?? []),\n");
-            }
-            out.push_str("      ],\n");
-        }
-        out.push_str("      data,\n");
-        out.push_str("    };\n");
         out.push_str("  }\n");
     }
 }
 
-/// Returns `true` if any field in the slice is a dynamic field (has
-/// SizePrefixed codec).
-fn has_dynamic_field_defs(fields: &[IdlFieldDef]) -> bool {
-    fields.iter().any(is_field_def_dynamic)
+/// A type's field or an instruction argument, as its codec sees it.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    name: &'a str,
+    ty: &'a IdlType,
+    codec: Option<&'a IdlCodec>,
 }
 
-/// Returns `true` if a field def has a SizePrefixed or Remainder codec
-/// (dynamic).
-fn is_field_def_dynamic(field: &IdlFieldDef) -> bool {
-    matches!(field.codec, Some(IdlCodec::SizePrefixed { .. } | IdlCodec::Remainder { .. }))
+impl Member<'_> {
+    /// Returns `true` for a SizePrefixed or Remainder codec.
+    fn is_dynamic(&self) -> bool {
+        matches!(self.codec, Some(IdlCodec::SizePrefixed { .. } | IdlCodec::Remainder { .. }))
+    }
+
+    /// Prefix byte width, u32 unless the codec says otherwise.
+    fn prefix_bytes(&self) -> usize {
+        match self.codec {
+            Some(IdlCodec::SizePrefixed { prefix, .. }) => scalar_repr_bytes(prefix),
+            _ => 4,
+        }
+    }
+
+    /// Generate the codec expression, using codec metadata if present.
+    fn ts_codec(&self, target: TsTarget) -> String {
+        if let Some(IdlCodec::SizePrefixed { item, .. }) = self.codec {
+            let pfx_codec = prefix_codec(self.prefix_bytes());
+            if is_string_type(self.ty) {
+                return format!("addCodecSizePrefix(getUtf8Codec(), {pfx_codec})");
+            }
+            if let IdlType::Vec { vec } = self.ty {
+                let item_ty = item.as_ref().map_or(&**vec, |item| &item.ty);
+                return format!(
+                    "getArrayCodec({}, {{ size: {pfx_codec} }})",
+                    ts_codec(item_ty, target)
+                );
+            }
+        }
+        ts_codec(self.ty, target)
+    }
 }
 
-/// Returns `true` if an instruction arg is dynamic (has SizePrefixed or
-/// Remainder codec).
-fn is_arg_dynamic(arg: &IdlArg) -> bool {
-    matches!(arg.codec, Some(IdlCodec::SizePrefixed { .. } | IdlCodec::Remainder { .. }))
+fn field_members(fields: &[IdlFieldDef]) -> Vec<Member<'_>> {
+    fields.iter().map(|f| Member { name: &f.name, ty: &f.ty, codec: f.codec.as_ref() }).collect()
+}
+
+fn arg_members(args: &[IdlArg]) -> Vec<Member<'_>> {
+    args.iter().map(|a| Member { name: &a.name, ty: &a.ty, codec: a.codec.as_ref() }).collect()
+}
+
+/// `a: source.a, b: source.b`
+fn copy_members(members: &[Member<'_>], source: &str) -> String {
+    members
+        .iter()
+        .map(|m| format!("{}: {source}.{}", m.name, m.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn emit_struct_codec(
+    out: &mut String,
+    var: &str,
+    members: &[Member<'_>],
+    pad: &str,
+    target: TsTarget,
+) {
+    writeln!(out, "{pad}const {var} = getStructCodec([").expect("write to String");
+    for m in members {
+        writeln!(out, "{pad}  [\"{}\", {}],", m.name, m.ts_codec(target)).expect("write to String");
+    }
+    writeln!(out, "{pad}]);").expect("write to String");
 }
 
 /// Emit a custom codec object for a type with dynamic fields (compact layout).
-///
-/// Layout: `[fixed fields][all length prefixes][all tail data]`
-fn emit_compact_type_codec(out: &mut String, name: &str, fields: &[IdlFieldDef], target: TsTarget) {
-    let fixed_fields: Vec<_> = fields.iter().filter(|f| !is_field_def_dynamic(f)).collect();
-    let dyn_fields: Vec<_> = fields.iter().filter(|f| is_field_def_dynamic(f)).collect();
-
-    let buf_ctor = match target {
-        TsTarget::Web3js => "Uint8Array.from",
-        TsTarget::Kit => "Uint8Array.from",
-    };
-
+fn emit_compact_type_codec(out: &mut String, name: &str, fields: &[Member<'_>], target: TsTarget) {
     writeln!(out, "export const {name}Codec = {{").expect("write to String");
 
     writeln!(out, "  encode(value: {name}): Uint8Array {{").expect("write to String");
-
-    // Phase 1: fixed fields
-    if fixed_fields.is_empty() {
-        out.push_str("    const fixedBytes = new Uint8Array(0);\n");
-    } else {
-        out.push_str("    const fixedCodec = getStructCodec([\n");
-        for f in &fixed_fields {
-            writeln!(out, "      [\"{}\", {}],", f.name, ts_codec_for_field_def(f, target))
-                .expect("write to String");
-        }
-        out.push_str("    ]);\n");
-        let fixed_names: Vec<String> =
-            fixed_fields.iter().map(|f| format!("{}: value.{}", f.name, f.name)).collect();
-        writeln!(
-            out,
-            "    const fixedBytes = fixedCodec.encode({{ {} }});",
-            fixed_names.join(", ")
-        )
-        .expect("write to String");
-    }
-
-    // Phase 2: length prefixes
-    for f in &dyn_fields {
-        let pfx = codec_prefix_bytes(&f.codec);
-        let pfx_codec = prefix_codec(pfx);
-        if is_optional_dynamic_string(&f.ty) || is_optional_dynamic_vec(&f.ty) {
-            writeln!(
-                out,
-                "    const {name}Tag = getU8Codec().encode(value.{name} === null ? 0 : 1);",
-                name = f.name
-            )
-            .expect("write to String");
-        } else if is_string_type(&f.ty) {
-            writeln!(
-                out,
-                "    const {name}Bytes = new TextEncoder().encode(value.{name});",
-                name = f.name
-            )
-            .expect("write to String");
-            writeln!(
-                out,
-                "    const {name}Prefix = {codec}.encode({name}Bytes.length);",
-                name = f.name,
-                codec = pfx_codec
-            )
-            .expect("write to String");
-        } else {
-            // Vec
-            writeln!(
-                out,
-                "    const {name}Prefix = {codec}.encode(value.{name}.length);",
-                name = f.name,
-                codec = pfx_codec
-            )
-            .expect("write to String");
-        }
-    }
-
-    // Phase 3: tail data
-    for f in &dyn_fields {
-        if let Some(inner) = optional_dynamic_inner(&f.ty) {
-            let pfx = codec_prefix_bytes(&f.codec);
-            let pfx_codec = prefix_codec(pfx);
-            if is_string_type(inner) {
-                writeln!(
-                    out,
-                    "    const {name}Payload = value.{name} === null ? new Uint8Array(0) : new \
-                     TextEncoder().encode(value.{name});",
-                    name = f.name
-                )
-                .expect("write to String");
-                writeln!(
-                    out,
-                    "    const {name}Bytes = value.{name} === null ? new Uint8Array(0) : \
-                     {buf}([...{pfx}.encode({name}Payload.length), ...{name}Payload]);",
-                    name = f.name,
-                    buf = buf_ctor,
-                    pfx = pfx_codec,
-                )
-                .expect("write to String");
-            } else if let IdlType::Vec { vec } = inner {
-                let item_codec = ts_codec(vec, target);
-                writeln!(
-                    out,
-                    "    const {name}Payload = value.{name} === null ? new Uint8Array(0) : \
-                     getArrayCodec({item_codec}, {{ size: value.{name}.length \
-                     }}).encode(value.{name});",
-                    name = f.name,
-                )
-                .expect("write to String");
-                writeln!(
-                    out,
-                    "    const {name}Bytes = value.{name} === null ? new Uint8Array(0) : \
-                     {buf}([...{pfx}.encode(value.{name}.length), ...{name}Payload]);",
-                    name = f.name,
-                    buf = buf_ctor,
-                    pfx = pfx_codec,
-                )
-                .expect("write to String");
-            }
-        } else if is_string_type(&f.ty) {
-            // Already encoded as `{name}Bytes` in phase 2
-        } else if let IdlType::Vec { vec } = &f.ty {
-            let item_codec = ts_codec(vec, target);
-            writeln!(
-                out,
-                "    const {name}Bytes = getArrayCodec({item_codec}, {{ size: value.{name}.length \
-                 }}).encode(value.{name});",
-                name = f.name,
-            )
-            .expect("write to String");
-        }
-    }
-
-    // Concatenate all phases
-    let mut concat_parts = vec!["fixedBytes".to_string()];
-    for f in &dyn_fields {
-        if optional_dynamic_inner(&f.ty).is_some() {
-            concat_parts.push(format!("{}Tag", f.name));
-        } else {
-            concat_parts.push(format!("{}Prefix", f.name));
-        }
-    }
-    for f in &dyn_fields {
-        concat_parts.push(format!("{}Bytes", f.name));
-    }
-
-    writeln!(
-        out,
-        "    return {}([{}]);",
-        buf_ctor,
-        concat_parts.iter().map(|p| format!("...{p}")).collect::<Vec<_>>().join(", ")
-    )
-    .expect("write to String");
+    let parts = emit_compact_encoding(out, fields, "value", target);
+    writeln!(out, "    return Uint8Array.from([{parts}]);").expect("write to String");
     out.push_str("  },\n");
 
     writeln!(out, "  decode(data: Uint8Array): {name} {{").expect("write to String");
     out.push_str("    let offset = 0;\n");
-
-    // Phase 1: decode fixed fields
-    if !fixed_fields.is_empty() {
-        out.push_str("    const fixedCodec = getStructCodec([\n");
-        for f in &fixed_fields {
-            writeln!(out, "      [\"{}\", {}],", f.name, ts_codec_for_field_def(f, target))
-                .expect("write to String");
-        }
-        out.push_str("    ]);\n");
-        out.push_str("    const fixedResult = fixedCodec.decode(data.slice(offset));\n");
-        out.push_str(
-            "    offset += fixedCodec.fixedSize ?? fixedCodec.encode(fixedResult).length;\n",
-        );
-    }
-
-    // Phase 2: decode length prefixes
-    for f in &dyn_fields {
-        let pfx = codec_prefix_bytes(&f.codec);
-        let pfx_codec = prefix_codec(pfx);
-        if optional_dynamic_inner(&f.ty).is_some() {
-            writeln!(
-                out,
-                "    const {name}Tag = getU8Codec().decode(data.slice(offset));",
-                name = f.name
-            )
-            .expect("write to String");
-            out.push_str("    offset += 1;\n");
-            writeln!(
-                out,
-                "    if ({name}Tag !== 0 && {name}Tag !== 1) throw new Error(\"invalid option tag \
-                 for {name}\");",
-                name = f.name
-            )
-            .expect("write to String");
-        } else {
-            writeln!(
-                out,
-                "    const {name}Len = {codec}.decode(data.slice(offset));",
-                name = f.name,
-                codec = pfx_codec
-            )
-            .expect("write to String");
-            writeln!(out, "    offset += {pfx};").expect("write to String");
-        }
-    }
-
-    // Phase 3: decode tail data
-    for f in &dyn_fields {
-        if let Some(inner) = optional_dynamic_inner(&f.ty) {
-            let pfx = codec_prefix_bytes(&f.codec);
-            let pfx_codec = prefix_codec(pfx);
-            if is_string_type(inner) {
-                writeln!(out, "    let {name}: string | null = null;", name = f.name)
-                    .expect("write to String");
-                writeln!(out, "    if ({name}Tag === 1) {{", name = f.name)
-                    .expect("write to String");
-                writeln!(
-                    out,
-                    "      const {name}Len = {codec}.decode(data.slice(offset));",
-                    name = f.name,
-                    codec = pfx_codec
-                )
-                .expect("write to String");
-                writeln!(out, "      offset += {pfx};").expect("write to String");
-                writeln!(
-                    out,
-                    "      {name} = new TextDecoder().decode(data.slice(offset, offset + \
-                     Number({name}Len)));",
-                    name = f.name
-                )
-                .expect("write to String");
-                writeln!(out, "      offset += Number({}Len);", f.name).expect("write to String");
-                out.push_str("    }\n");
-            } else if let IdlType::Vec { vec } = inner {
-                let item_codec = ts_codec(vec, target);
-                writeln!(
-                    out,
-                    "    let {name}: Array<{item_ty}> | null = null;",
-                    name = f.name,
-                    item_ty = ts_type(vec),
-                )
-                .expect("write to String");
-                writeln!(out, "    if ({name}Tag === 1) {{", name = f.name)
-                    .expect("write to String");
-                writeln!(
-                    out,
-                    "      const {name}Len = {codec}.decode(data.slice(offset));",
-                    name = f.name,
-                    codec = pfx_codec
-                )
-                .expect("write to String");
-                writeln!(out, "      offset += {pfx};").expect("write to String");
-                writeln!(
-                    out,
-                    "      const {name}Codec = getArrayCodec({item_codec}, {{ size: \
-                     Number({name}Len) }});",
-                    name = f.name,
-                )
-                .expect("write to String");
-                writeln!(
-                    out,
-                    "      {name} = {name}Codec.decode(data.slice(offset));",
-                    name = f.name
-                )
-                .expect("write to String");
-                writeln!(out, "      offset += {name}Codec.encode({name}).length;", name = f.name)
-                    .expect("write to String");
-                out.push_str("    }\n");
-            }
-        } else if is_string_type(&f.ty) {
-            writeln!(
-                out,
-                "    const {name} = new TextDecoder().decode(data.slice(offset, offset + \
-                 Number({name}Len)));",
-                name = f.name
-            )
-            .expect("write to String");
-            writeln!(out, "    offset += Number({}Len);", f.name).expect("write to String");
-        } else if let IdlType::Vec { vec } = &f.ty {
-            let item_codec = ts_codec(vec, target);
-            writeln!(
-                out,
-                "    const {name}Codec = getArrayCodec({item_codec}, {{ size: Number({name}Len) \
-                 }});",
-                name = f.name,
-            )
-            .expect("write to String");
-            writeln!(
-                out,
-                "    const {name} = {name}Codec.decode(data.slice(offset));",
-                name = f.name
-            )
-            .expect("write to String");
-            writeln!(out, "    offset += {name}Codec.encode({name}).length;", name = f.name)
-                .expect("write to String");
-        }
-    }
-
-    // Build return object
-    let mut field_exprs = Vec::new();
-    for f in &fixed_fields {
-        field_exprs.push(format!("{}: fixedResult.{}", f.name, f.name));
-    }
-    for f in &dyn_fields {
-        field_exprs.push(f.name.clone());
-    }
-    writeln!(out, "    return {{ {} }};", field_exprs.join(", ")).expect("write to String");
+    let decoded = emit_compact_decoding(out, fields, "    ", target);
+    writeln!(out, "    return {{ {decoded} }};").expect("write to String");
     out.push_str("  },\n");
 
     out.push_str("};\n\n");
 }
 
-/// Emit compact (3-phase) encoding for an instruction with dynamic fields.
+/// Emit the encoding of the members of `source` and return the byte arrays to
+/// concatenate.
 ///
-/// Layout: `[disc][fixed fields][all length prefixes][all dynamic data]`
+/// Layout: `[fixed fields][all length prefixes][all tail data]`
 fn emit_compact_encoding(
     out: &mut String,
-    ix: &crate::types::IdlInstruction,
-    disc_str: &str,
+    members: &[Member<'_>],
+    source: &str,
     target: TsTarget,
-    buf_ctor: &str,
-) {
-    let fixed_args: Vec<_> = ix.args.iter().filter(|a| !is_arg_dynamic(a)).collect();
-    let dyn_args: Vec<_> = ix.args.iter().filter(|a| is_arg_dynamic(a)).collect();
-
-    out.push_str("    const disc = new Uint8Array([");
-    out.push_str(disc_str);
-    out.push_str("]);\n");
+) -> String {
+    let (dynamic, fixed): (Vec<_>, Vec<_>) = members.iter().partition(|m| m.is_dynamic());
 
     // Phase 1: fixed fields
-    if fixed_args.is_empty() {
+    if fixed.is_empty() {
         out.push_str("    const fixedBytes = new Uint8Array(0);\n");
     } else {
-        out.push_str("    const fixedCodec = getStructCodec([\n");
-        for arg in &fixed_args {
-            writeln!(out, "      [\"{}\", {}],", arg.name, ts_codec_for_arg(arg, target))
-                .expect("write to String");
-        }
-        out.push_str("    ]);\n");
-        let fixed_names: Vec<String> =
-            fixed_args.iter().map(|a| format!("{}: input.{}", a.name, a.name)).collect();
+        emit_struct_codec(out, "fixedCodec", &fixed, "    ", target);
         writeln!(
             out,
             "    const fixedBytes = fixedCodec.encode({{ {} }});",
-            fixed_names.join(", ")
+            copy_members(&fixed, source)
         )
         .expect("write to String");
     }
 
     // Phase 2: length prefixes
-    for arg in &dyn_args {
-        let pfx = codec_prefix_bytes(&arg.codec);
-        let pfx_codec = prefix_codec(pfx);
-        if optional_dynamic_inner(&arg.ty).is_some() {
+    let mut parts = vec!["...fixedBytes".to_string()];
+    for m in &dynamic {
+        let name = m.name;
+        let pfx_codec = prefix_codec(m.prefix_bytes());
+        if optional_dynamic_inner(m.ty).is_some() {
             writeln!(
                 out,
-                "    const {name}Tag = getU8Codec().encode(input.{name} === null ? 0 : 1);",
-                name = arg.name
+                "    const {name}Tag = getU8Codec().encode({source}.{name} === null ? 0 : 1);"
             )
             .expect("write to String");
-        } else if is_string_type(&arg.ty) {
-            writeln!(
-                out,
-                "    const {name}Bytes = new TextEncoder().encode(input.{name});",
-                name = arg.name
-            )
-            .expect("write to String");
-            writeln!(
-                out,
-                "    const {name}Prefix = {codec}.encode({name}Bytes.length);",
-                name = arg.name,
-                codec = pfx_codec
-            )
-            .expect("write to String");
-        } else {
-            // Vec
-            writeln!(
-                out,
-                "    const {name}Prefix = {codec}.encode(input.{name}.length);",
-                name = arg.name,
-                codec = pfx_codec
-            )
-            .expect("write to String");
+            parts.push(format!("...{name}Tag"));
+            continue;
         }
+        if is_string_type(m.ty) {
+            writeln!(out, "    const {name}Bytes = new TextEncoder().encode({source}.{name});")
+                .expect("write to String");
+            writeln!(out, "    const {name}Prefix = {pfx_codec}.encode({name}Bytes.length);")
+                .expect("write to String");
+        } else {
+            writeln!(out, "    const {name}Prefix = {pfx_codec}.encode({source}.{name}.length);")
+                .expect("write to String");
+        }
+        parts.push(format!("...{name}Prefix"));
     }
 
     // Phase 3: tail data
-    for arg in &dyn_args {
-        if let Some(inner) = optional_dynamic_inner(&arg.ty) {
-            let pfx = codec_prefix_bytes(&arg.codec);
-            let pfx_codec = prefix_codec(pfx);
+    for m in &dynamic {
+        let name = m.name;
+        if let Some(inner) = optional_dynamic_inner(m.ty) {
+            let pfx_codec = prefix_codec(m.prefix_bytes());
             if is_string_type(inner) {
                 writeln!(
                     out,
-                    "    const {name}Payload = input.{name} === null ? new Uint8Array(0) : new \
-                     TextEncoder().encode(input.{name});",
-                    name = arg.name
+                    "    const {name}Payload = {source}.{name} === null ? new Uint8Array(0) : new \
+                     TextEncoder().encode({source}.{name});"
                 )
                 .expect("write to String");
                 writeln!(
                     out,
-                    "    const {name}Bytes = input.{name} === null ? new Uint8Array(0) : \
-                     {buf}([...{pfx}.encode({name}Payload.length), ...{name}Payload]);",
-                    name = arg.name,
-                    buf = buf_ctor,
-                    pfx = pfx_codec,
+                    "    const {name}Bytes = {source}.{name} === null ? new Uint8Array(0) : \
+                     Uint8Array.from([...{pfx_codec}.encode({name}Payload.length), \
+                     ...{name}Payload]);"
                 )
                 .expect("write to String");
             } else if let IdlType::Vec { vec } = inner {
                 let item_codec = ts_codec(vec, target);
                 writeln!(
                     out,
-                    "    const {name}Payload = input.{name} === null ? new Uint8Array(0) : \
-                     getArrayCodec({item_codec}, {{ size: input.{name}.length \
-                     }}).encode(input.{name});",
-                    name = arg.name,
+                    "    const {name}Payload = {source}.{name} === null ? new Uint8Array(0) : \
+                     getArrayCodec({item_codec}, {{ size: {source}.{name}.length \
+                     }}).encode({source}.{name});"
                 )
                 .expect("write to String");
                 writeln!(
                     out,
-                    "    const {name}Bytes = input.{name} === null ? new Uint8Array(0) : \
-                     {buf}([...{pfx}.encode(input.{name}.length), ...{name}Payload]);",
-                    name = arg.name,
-                    buf = buf_ctor,
-                    pfx = pfx_codec,
+                    "    const {name}Bytes = {source}.{name} === null ? new Uint8Array(0) : \
+                     Uint8Array.from([...{pfx_codec}.encode({source}.{name}.length), \
+                     ...{name}Payload]);"
                 )
                 .expect("write to String");
             }
-        } else if is_string_type(&arg.ty) {
-            // Already encoded as `{name}Bytes` in phase 2
-        } else if let IdlType::Vec { vec } = &arg.ty {
+        } else if let IdlType::Vec { vec } = m.ty {
+            // A string is already encoded as `{name}Bytes` in phase 2.
             let item_codec = ts_codec(vec, target);
             writeln!(
                 out,
-                "    const {name}Bytes = getArrayCodec({item_codec}, {{ size: input.{name}.length \
-                 }}).encode(input.{name});",
-                name = arg.name,
+                "    const {name}Bytes = getArrayCodec({item_codec}, {{ size: \
+                 {source}.{name}.length }}).encode({source}.{name});"
             )
             .expect("write to String");
         }
+        parts.push(format!("...{name}Bytes"));
     }
 
-    // Concatenate all phases
-    let mut concat_parts = vec!["disc".to_string(), "fixedBytes".to_string()];
-    for arg in &dyn_args {
-        if optional_dynamic_inner(&arg.ty).is_some() {
-            concat_parts.push(format!("{}Tag", arg.name));
-        } else {
-            concat_parts.push(format!("{}Prefix", arg.name));
-        }
-    }
-    for arg in &dyn_args {
-        concat_parts.push(format!("{}Bytes", arg.name));
-    }
-
-    writeln!(
-        out,
-        "    const data = {}([{}]);",
-        buf_ctor,
-        concat_parts.iter().map(|p| format!("...{p}")).collect::<Vec<_>>().join(", ")
-    )
-    .expect("write to String");
+    parts.join(", ")
 }
 
-/// Emit compact (3-phase) decoding for an instruction with dynamic fields.
-fn emit_compact_decode(
+/// Emit the decoding of a compact layout from `data` at `offset`, and return
+/// the members of the decoded object literal.
+fn emit_compact_decoding(
     out: &mut String,
-    ix: &crate::types::IdlInstruction,
-    const_name: &str,
-    pascal: &str,
+    members: &[Member<'_>],
+    pad: &str,
     target: TsTarget,
-) {
-    let fixed_args: Vec<_> = ix.args.iter().filter(|a| !is_arg_dynamic(a)).collect();
-    let dyn_args: Vec<_> = ix.args.iter().filter(|a| is_arg_dynamic(a)).collect();
-
-    writeln!(out, "      let offset = {const_name}.length;").expect("write to String");
+) -> String {
+    let (dynamic, fixed): (Vec<_>, Vec<_>) = members.iter().partition(|m| m.is_dynamic());
 
     // Phase 1: decode fixed fields
-    if !fixed_args.is_empty() {
-        out.push_str("      const fixedCodec = getStructCodec([\n");
-        for arg in &fixed_args {
-            writeln!(out, "        [\"{}\", {}],", arg.name, ts_codec_for_arg(arg, target))
-                .expect("write to String");
-        }
-        out.push_str("      ]);\n");
-        out.push_str("      const fixedResult = fixedCodec.decode(data.slice(offset));\n");
-        out.push_str(
-            "      offset += fixedCodec.fixedSize ?? fixedCodec.encode(fixedResult).length;\n",
-        );
+    if !fixed.is_empty() {
+        emit_struct_codec(out, "fixedCodec", &fixed, pad, target);
+        writeln!(out, "{pad}const fixedResult = fixedCodec.decode(data.slice(offset));")
+            .expect("write to String");
+        writeln!(
+            out,
+            "{pad}offset += fixedCodec.fixedSize ?? fixedCodec.encode(fixedResult).length;"
+        )
+        .expect("write to String");
     }
 
     // Phase 2: decode length prefixes
-    for arg in &dyn_args {
-        let pfx = codec_prefix_bytes(&arg.codec);
-        let pfx_codec = prefix_codec(pfx);
-        if optional_dynamic_inner(&arg.ty).is_some() {
+    for m in &dynamic {
+        let name = m.name;
+        if optional_dynamic_inner(m.ty).is_some() {
+            writeln!(out, "{pad}const {name}Tag = getU8Codec().decode(data.slice(offset));")
+                .expect("write to String");
+            writeln!(out, "{pad}offset += 1;").expect("write to String");
             writeln!(
                 out,
-                "      const {name}Tag = getU8Codec().decode(data.slice(offset));",
-                name = arg.name
-            )
-            .expect("write to String");
-            out.push_str("      offset += 1;\n");
-            writeln!(
-                out,
-                "      if ({name}Tag !== 0 && {name}Tag !== 1) throw new Error(\"invalid option \
-                 tag for {name}\");",
-                name = arg.name
+                "{pad}if ({name}Tag !== 0 && {name}Tag !== 1) throw new Error(\"invalid option tag \
+                 for {name}\");"
             )
             .expect("write to String");
         } else {
-            writeln!(
-                out,
-                "      const {name}Len = {codec}.decode(data.slice(offset));",
-                name = arg.name,
-                codec = pfx_codec
-            )
-            .expect("write to String");
-            writeln!(out, "      offset += {pfx};").expect("write to String");
+            emit_length_decoding(out, m, pad);
         }
     }
 
     // Phase 3: decode tail data
-    for arg in &dyn_args {
-        if let Some(inner) = optional_dynamic_inner(&arg.ty) {
-            let pfx = codec_prefix_bytes(&arg.codec);
-            let pfx_codec = prefix_codec(pfx);
-            if is_string_type(inner) {
-                writeln!(out, "      let {name}: string | null = null;", name = arg.name)
-                    .expect("write to String");
-                writeln!(out, "      if ({name}Tag === 1) {{", name = arg.name)
-                    .expect("write to String");
-                writeln!(
-                    out,
-                    "        const {name}Len = {codec}.decode(data.slice(offset));",
-                    name = arg.name,
-                    codec = pfx_codec
-                )
+    for m in &dynamic {
+        let name = m.name;
+        if let Some(inner) = optional_dynamic_inner(m.ty) {
+            writeln!(out, "{pad}let {name}: {} | null = null;", ts_type(inner))
                 .expect("write to String");
-                writeln!(out, "        offset += {pfx};").expect("write to String");
-                writeln!(
-                    out,
-                    "        {name} = new TextDecoder().decode(data.slice(offset, offset + \
-                     Number({name}Len)));",
-                    name = arg.name
-                )
-                .expect("write to String");
-                writeln!(out, "        offset += Number({}Len);", arg.name)
-                    .expect("write to String");
-                out.push_str("      }\n");
-            } else if let IdlType::Vec { vec } = inner {
-                let item_codec = ts_codec(vec, target);
-                writeln!(
-                    out,
-                    "      let {name}: Array<{item_ty}> | null = null;",
-                    name = arg.name,
-                    item_ty = ts_type(vec),
-                )
-                .expect("write to String");
-                writeln!(out, "      if ({name}Tag === 1) {{", name = arg.name)
-                    .expect("write to String");
-                writeln!(
-                    out,
-                    "        const {name}Len = {codec}.decode(data.slice(offset));",
-                    name = arg.name,
-                    codec = pfx_codec
-                )
-                .expect("write to String");
-                writeln!(out, "        offset += {pfx};").expect("write to String");
-                writeln!(
-                    out,
-                    "        const {name}Codec = getArrayCodec({item_codec}, {{ size: \
-                     Number({name}Len) }});",
-                    name = arg.name,
-                )
-                .expect("write to String");
-                writeln!(
-                    out,
-                    "        {name} = {name}Codec.decode(data.slice(offset));",
-                    name = arg.name
-                )
-                .expect("write to String");
-                writeln!(
-                    out,
-                    "        offset += {name}Codec.encode({name}).length;",
-                    name = arg.name
-                )
-                .expect("write to String");
-                out.push_str("      }\n");
-            }
-        } else if is_string_type(&arg.ty) {
-            writeln!(
-                out,
-                "      const {name} = new TextDecoder().decode(data.slice(offset, offset + \
-                 Number({name}Len)));",
-                name = arg.name
-            )
-            .expect("write to String");
-            writeln!(out, "      offset += Number({}Len);", arg.name).expect("write to String");
-        } else if let IdlType::Vec { vec } = &arg.ty {
-            let item_codec = ts_codec(vec, target);
-            writeln!(
-                out,
-                "      const {name}Codec = getArrayCodec({item_codec}, {{ size: Number({name}Len) \
-                 }});",
-                name = arg.name,
-            )
-            .expect("write to String");
-            writeln!(
-                out,
-                "      const {name} = {name}Codec.decode(data.slice(offset));",
-                name = arg.name
-            )
-            .expect("write to String");
-            writeln!(out, "      offset += {name}Codec.encode({name}).length;", name = arg.name)
-                .expect("write to String");
+            writeln!(out, "{pad}if ({name}Tag === 1) {{").expect("write to String");
+            let inner_pad = format!("{pad}  ");
+            emit_length_decoding(out, m, &inner_pad);
+            emit_payload_decoding(out, name, inner, &inner_pad, "", target);
+            writeln!(out, "{pad}}}").expect("write to String");
+        } else {
+            emit_payload_decoding(out, name, m.ty, pad, "const ", target);
         }
     }
 
-    // Build the return object
-    let mut field_exprs = Vec::new();
-    for arg in &fixed_args {
-        field_exprs.push(format!("{}: fixedResult.{}", arg.name, arg.name));
+    let mut exprs: Vec<String> =
+        fixed.iter().map(|m| format!("{}: fixedResult.{}", m.name, m.name)).collect();
+    exprs.extend(dynamic.iter().map(|m| m.name.to_string()));
+    exprs.join(", ")
+}
+
+fn emit_length_decoding(out: &mut String, m: &Member<'_>, pad: &str) {
+    let name = m.name;
+    let pfx = m.prefix_bytes();
+    let pfx_codec = prefix_codec(pfx);
+    writeln!(out, "{pad}const {name}Len = {pfx_codec}.decode(data.slice(offset));")
+        .expect("write to String");
+    writeln!(out, "{pad}offset += {pfx};").expect("write to String");
+}
+
+/// Emit the decoding of a string or vec whose length is in `{name}Len`.
+fn emit_payload_decoding(
+    out: &mut String,
+    name: &str,
+    ty: &IdlType,
+    pad: &str,
+    binding: &str,
+    target: TsTarget,
+) {
+    if is_string_type(ty) {
+        writeln!(
+            out,
+            "{pad}{binding}{name} = new TextDecoder().decode(data.slice(offset, offset + \
+             Number({name}Len)));"
+        )
+        .expect("write to String");
+        writeln!(out, "{pad}offset += Number({name}Len);").expect("write to String");
+    } else if let IdlType::Vec { vec } = ty {
+        let item_codec = ts_codec(vec, target);
+        writeln!(
+            out,
+            "{pad}const {name}Codec = getArrayCodec({item_codec}, {{ size: Number({name}Len) }});"
+        )
+        .expect("write to String");
+        writeln!(out, "{pad}{binding}{name} = {name}Codec.decode(data.slice(offset));")
+            .expect("write to String");
+        writeln!(out, "{pad}offset += {name}Codec.encode({name}).length;")
+            .expect("write to String");
     }
-    for arg in &dyn_args {
-        field_exprs.push(arg.name.clone());
-    }
-    writeln!(
-        out,
-        "      return {{ type: ProgramInstruction.{}, args: {{ {} }} }};",
-        pascal,
-        field_exprs.join(", ")
-    )
-    .expect("write to String");
 }
 
 fn account_role(signer: bool, writable: bool) -> &'static str {
@@ -1645,13 +1122,11 @@ fn account_role(signer: bool, writable: bool) -> &'static str {
     }
 }
 
-#[derive(Clone)]
 struct PdaParam {
     name: String,
     ty: PdaParamType,
 }
 
-#[derive(Clone)]
 enum PdaParamType {
     Account,
     Arg(IdlType),
@@ -1666,7 +1141,7 @@ struct PdaInfo {
 
 fn collect_pdas(idl: &Idl) -> Vec<PdaInfo> {
     let mut pdas: Vec<PdaInfo> = Vec::new();
-    let mut seen_seeds: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_seeds: HashSet<String> = HashSet::new();
     let mut used_helper_names: HashMap<String, usize> = HashMap::new();
 
     for ix in &idl.instructions {
@@ -1678,30 +1153,19 @@ fn collect_pdas(idl: &Idl) -> Vec<PdaInfo> {
             }
 
             // Use a serialized form for dedup since IdlPdaSeed doesn't impl Hash
-            let seed_key = format!("{seeds:?}").into_bytes();
-            if !seen_seeds.insert(seed_key) {
+            if !seen_seeds.insert(format!("{seeds:?}")) {
                 continue;
             }
 
             let mut params: Vec<PdaParam> = Vec::new();
             for seed in seeds {
-                match seed {
-                    IdlPdaSeed::Const { .. } => {}
-                    IdlPdaSeed::Account { path } => {
-                        if !params.iter().any(|param| param.name == *path) {
-                            params.push(PdaParam { name: path.clone(), ty: PdaParamType::Account });
-                        }
-                    }
-                    IdlPdaSeed::AccountField { .. } => {}
-                    IdlPdaSeed::Arg { path, ty, .. } => {
-                        if params.iter().any(|param| param.name == *path) {
-                            continue;
-                        }
-                        params.push(PdaParam {
-                            name: path.clone(),
-                            ty: PdaParamType::Arg(ty.clone()),
-                        });
-                    }
+                let (path, ty) = match seed {
+                    IdlPdaSeed::Const { .. } | IdlPdaSeed::AccountField { .. } => continue,
+                    IdlPdaSeed::Account { path } => (path, PdaParamType::Account),
+                    IdlPdaSeed::Arg { path, ty, .. } => (path, PdaParamType::Arg(ty.clone())),
+                };
+                if !params.iter().any(|param| param.name == *path) {
+                    params.push(PdaParam { name: path.clone(), ty });
                 }
             }
 
@@ -1716,7 +1180,7 @@ fn collect_pdas(idl: &Idl) -> Vec<PdaInfo> {
     pdas
 }
 
-fn emit_pda_helpers(out: &mut String, pdas: &[PdaInfo], target: TsTarget, program_name: &str) {
+fn emit_pda_helpers(out: &mut String, pdas: &[PdaInfo], target: TsTarget, class_name: &str) {
     out.push_str("/* PDA Helpers */\n");
 
     for pda in pdas {
@@ -1731,31 +1195,17 @@ fn emit_pda_helpers(out: &mut String, pdas: &[PdaInfo], target: TsTarget, progra
             .collect::<Vec<_>>()
             .join(", ");
 
+        writeln!(out, "export async function {}({params}): Promise<Address> {{", pda.helper_name)
+            .expect("write to String");
         match target {
             TsTarget::Web3js => {
-                writeln!(
-                    out,
-                    "export async function {}({}): Promise<Address> {{",
-                    pda.helper_name, params
-                )
-                .expect("write to String");
                 out.push_str("  return (await Address.findProgramAddress(\n");
                 out.push_str("    [\n");
                 write_ts_pda_seed_lines(out, &pda.seeds, target, &arg_types);
-                writeln!(
-                    out,
-                    "    ],\n    {}Client.programId,\n  ))[0];",
-                    snake_to_pascal(program_name)
-                )
-                .expect("write to String");
+                writeln!(out, "    ],\n    {class_name}.programId,\n  ))[0];")
+                    .expect("write to String");
             }
             TsTarget::Kit => {
-                writeln!(
-                    out,
-                    "export async function {}({}): Promise<Address> {{",
-                    pda.helper_name, params
-                )
-                .expect("write to String");
                 out.push_str("  return (await getProgramDerivedAddress({\n");
                 out.push_str("    programAddress: PROGRAM_ADDRESS,\n");
                 out.push_str("    seeds: [\n");
@@ -1768,26 +1218,14 @@ fn emit_pda_helpers(out: &mut String, pdas: &[PdaInfo], target: TsTarget, progra
     }
 }
 
-fn ts_pda_helper_name(field_name: &str) -> String {
-    format!("find{}Address", snake_to_pascal(field_name))
-}
-
 fn unique_pda_helper_name(
     field_name: &str,
     used_helper_names: &mut HashMap<String, usize>,
 ) -> String {
-    let base = ts_pda_helper_name(field_name);
-    match used_helper_names.entry(base.clone()) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(1);
-            base
-        }
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
-            let suffix = *entry.get() + 1;
-            entry.insert(suffix);
-            format!("{base}{suffix}")
-        }
-    }
+    let base = format!("find{}Address", snake_to_pascal(field_name));
+    let count = used_helper_names.entry(base.clone()).or_insert(0);
+    *count += 1;
+    if *count == 1 { base } else { format!("{base}{count}") }
 }
 
 fn pda_helper_lookup(pdas: &[PdaInfo]) -> HashMap<String, String> {
@@ -1848,32 +1286,31 @@ fn emit_inline_pda_derivation(
     account_name: &str,
     seeds: &[IdlPdaSeed],
     idl: &Idl,
-    target: InlinePdaTarget<'_>,
+    target: TsTarget,
     arg_types: &HashMap<String, IdlType>,
     account_expr: &impl Fn(&str) -> String,
 ) {
-    let ts_target = target.target();
     match target {
-        InlinePdaTarget::Web3js { program_expr } => {
+        TsTarget::Web3js => {
             writeln!(
                 out,
                 "    accountsMap[\"{account_name}\"] = (await Address.findProgramAddress("
             )
             .expect("write to String");
             out.push_str("      [\n");
-            write_inline_pda_seed_lines(out, seeds, idl, ts_target, arg_types, account_expr);
-            writeln!(out, "      ],\n      {program_expr},\n    ))[0];").expect("write to String");
+            write_inline_pda_seed_lines(out, seeds, idl, target, arg_types, account_expr);
+            writeln!(out, "      ],\n      {}.programId,\n    ))[0];", client_class_name(idl))
+                .expect("write to String");
         }
-        InlinePdaTarget::Kit { .. } => {
+        TsTarget::Kit => {
             writeln!(
                 out,
                 "    accountsMap[\"{account_name}\"] = (await getProgramDerivedAddress({{"
             )
             .expect("write to String");
-            writeln!(out, "      programAddress: {},", target.program_expr())
-                .expect("write to String");
+            out.push_str("      programAddress: PROGRAM_ADDRESS,\n");
             out.push_str("      seeds: [\n");
-            write_inline_pda_seed_lines(out, seeds, idl, ts_target, arg_types, account_expr);
+            write_inline_pda_seed_lines(out, seeds, idl, target, arg_types, account_expr);
             out.push_str("      ],\n");
             out.push_str("    }))[0];\n");
         }
@@ -1921,7 +1358,7 @@ fn write_inline_pda_seed_lines(
     }
 }
 
-fn instruction_arg_types(ix: &crate::types::IdlInstruction) -> HashMap<String, IdlType> {
+fn instruction_arg_types(ix: &IdlInstruction) -> HashMap<String, IdlType> {
     ix.args.iter().map(|arg| (arg.name.clone(), arg.ty.clone())).collect()
 }
 
@@ -1980,8 +1417,7 @@ fn emit_account_field_seed_resolvers(
         .expect("write to String");
         writeln!(out, "    const {account_var} = this.decode{account}({data_var});")
             .expect("write to String");
-        writeln!(out, "    const {value_var} = {account_var}.{};", ts_field_access(field))
-            .expect("write to String");
+        writeln!(out, "    const {value_var} = {account_var}.{field};").expect("write to String");
     }
 }
 
@@ -1989,7 +1425,7 @@ fn has_account_field_pda_seeds(idl: &Idl) -> bool {
     idl.instructions.iter().any(instruction_has_account_field_pda_seeds)
 }
 
-fn instruction_has_account_field_pda_seeds(ix: &crate::types::IdlInstruction) -> bool {
+fn instruction_has_account_field_pda_seeds(ix: &IdlInstruction) -> bool {
     ix.accounts.iter().any(|account| {
         if let IdlResolver::Pda { seeds, .. } = &account.resolver {
             seeds.iter().any(|seed| matches!(seed, IdlPdaSeed::AccountField { .. }))
@@ -1997,22 +1433,6 @@ fn instruction_has_account_field_pda_seeds(ix: &crate::types::IdlInstruction) ->
             false
         }
     })
-}
-
-fn account_field_type(idl: &Idl, account: &str, field: &str) -> Option<IdlType> {
-    let mut current_account = account.to_string();
-    let mut field_ty = None;
-
-    for segment in field.split('.') {
-        let type_def = idl.types.iter().find(|ty| ty.name == current_account)?;
-        let field_def = type_def.fields.iter().find(|f| f.name == segment)?;
-        field_ty = Some(field_def.ty.clone());
-        if let IdlType::Defined { defined } = &field_def.ty {
-            current_account = defined.name.clone();
-        }
-    }
-
-    field_ty
 }
 
 fn account_field_data_var(path: &str, field: &str) -> String {
@@ -2042,10 +1462,6 @@ fn account_field_var_stem(path: &str, field: &str) -> String {
     out
 }
 
-fn ts_field_access(field: &str) -> String {
-    field.split('.').collect::<Vec<_>>().join(".")
-}
-
 fn is_identifier(path: &str) -> bool {
     let mut chars = path.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
@@ -2055,50 +1471,13 @@ fn is_identifier(path: &str) -> bool {
 fn ts_pda_arg_seed_expr(expr: &str, ty: &IdlType, target: TsTarget) -> String {
     match ty {
         IdlType::Primitive(p) => match p.as_str() {
-            "pubkey" => match target {
-                TsTarget::Web3js => format!("{expr}.toBytes()"),
-                TsTarget::Kit => format!("getAddressCodec().encode({expr})"),
-            },
-            "u8" => format!("getU8Codec().encode({expr})"),
-            "u16" => format!("getU16Codec().encode({expr})"),
-            "u32" => format!("getU32Codec().encode({expr})"),
-            "u64" => format!("getU64Codec().encode({expr})"),
-            "u128" => format!("getU128Codec().encode({expr})"),
-            "i8" => format!("getI8Codec().encode({expr})"),
-            "i16" => format!("getI16Codec().encode({expr})"),
-            "i32" => format!("getI32Codec().encode({expr})"),
-            "i64" => format!("getI64Codec().encode({expr})"),
-            "i128" => format!("getI128Codec().encode({expr})"),
-            "bool" => format!("getBooleanCodec().encode({expr})"),
-            other if other.starts_with('[') => expr.to_string(),
+            "pubkey" if target == TsTarget::Web3js => format!("{expr}.toBytes()"),
+            "pubkey" | "bool" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32"
+            | "i64" | "i128" => format!("{}.encode({expr})", primitive_ts_codec(p, target)),
             _ => expr.to_string(),
         },
         _ => expr.to_string(),
     }
-}
-
-/// Check if a type represents a string (for dynamic codec purposes).
-fn is_string_type(ty: &IdlType) -> bool {
-    matches!(ty, IdlType::Primitive(p) if p == "string")
-}
-
-fn optional_dynamic_inner(ty: &IdlType) -> Option<&IdlType> {
-    match ty {
-        IdlType::Option { option }
-            if is_string_type(option) || matches!(**option, IdlType::Vec { .. }) =>
-        {
-            Some(option)
-        }
-        _ => None,
-    }
-}
-
-fn is_optional_dynamic_string(ty: &IdlType) -> bool {
-    optional_dynamic_inner(ty).is_some_and(is_string_type)
-}
-
-fn is_optional_dynamic_vec(ty: &IdlType) -> bool {
-    optional_dynamic_inner(ty).is_some_and(|inner| matches!(inner, IdlType::Vec { .. }))
 }
 
 fn is_u8_type(ty: &IdlType) -> bool {
@@ -2107,23 +1486,6 @@ fn is_u8_type(ty: &IdlType) -> bool {
             ty,
             IdlType::Defined { defined } if builtin_defined_primitive(&defined.name) == Some("u8")
         )
-}
-
-fn builtin_defined_primitive(name: &str) -> Option<&'static str> {
-    match name {
-        "PodBool" => Some("bool"),
-        "PodU8" => Some("u8"),
-        "PodI8" => Some("i8"),
-        "PodU16" => Some("u16"),
-        "PodI16" => Some("i16"),
-        "PodU32" => Some("u32"),
-        "PodI32" => Some("i32"),
-        "PodU64" => Some("u64"),
-        "PodI64" => Some("i64"),
-        "PodU128" => Some("u128"),
-        "PodI128" => Some("i128"),
-        _ => None,
-    }
 }
 
 fn primitive_ts_type(primitive: &str) -> String {
@@ -2158,13 +1520,16 @@ fn primitive_ts_codec(primitive: &str, target: TsTarget) -> String {
         },
         "string" => "addCodecSizePrefix(getUtf8Codec(), getU32Codec())".to_string(),
         other if other.starts_with('[') => {
-            let size = super::parse_fixed_array_size(other).unwrap_or(1);
-            format!(
-                "transformCodec(fixCodecSize(getBytesCodec(), {size}), (value: Uint8Array) => value, value => Uint8Array.from(value))"
-            )
+            fixed_bytes_codec(super::parse_fixed_array_size(other).unwrap_or(1))
         }
         other => format!("/* unknown: {other} */"),
     }
+}
+
+fn fixed_bytes_codec(size: usize) -> String {
+    format!(
+        "transformCodec(fixCodecSize(getBytesCodec(), {size}), (value: Uint8Array) => value, value => Uint8Array.from(value))"
+    )
 }
 
 fn ts_type(ty: &IdlType) -> String {
@@ -2201,60 +1566,12 @@ fn ts_codec(ty: &IdlType, target: TsTarget) -> String {
         IdlType::Array { array } => {
             let (item, size) = array;
             if is_u8_type(item) {
-                format!(
-                    "transformCodec(fixCodecSize(getBytesCodec(), {size}), (value: Uint8Array) => value, value => Uint8Array.from(value))"
-                )
+                fixed_bytes_codec(*size)
             } else {
                 format!("getArrayCodec({}, {{ size: {} }})", ts_codec(item, target), size)
             }
         }
         IdlType::Generic { generic } => format!("/* generic: {generic} */"),
-    }
-}
-
-/// Generate codec expression for a field def, using its codec metadata if
-/// present.
-fn ts_codec_for_field_def(field: &IdlFieldDef, target: TsTarget) -> String {
-    match &field.codec {
-        Some(IdlCodec::SizePrefixed { prefix, item, .. }) => {
-            let pfx_bytes = scalar_repr_bytes(prefix);
-            let pfx_codec = prefix_codec(pfx_bytes);
-            if is_string_type(&field.ty) {
-                format!("addCodecSizePrefix(getUtf8Codec(), {pfx_codec})")
-            } else if let IdlType::Vec { vec } = &field.ty {
-                let item_codec = match item {
-                    Some(codec_item) => ts_codec(&codec_item.ty, target),
-                    None => ts_codec(vec, target),
-                };
-                format!("getArrayCodec({item_codec}, {{ size: {pfx_codec} }})")
-            } else {
-                ts_codec(&field.ty, target)
-            }
-        }
-        _ => ts_codec(&field.ty, target),
-    }
-}
-
-/// Generate codec expression for an instruction arg, using its codec metadata
-/// if present.
-fn ts_codec_for_arg(arg: &IdlArg, target: TsTarget) -> String {
-    match &arg.codec {
-        Some(IdlCodec::SizePrefixed { prefix, item, .. }) => {
-            let pfx_bytes = scalar_repr_bytes(prefix);
-            let pfx_codec = prefix_codec(pfx_bytes);
-            if is_string_type(&arg.ty) {
-                format!("addCodecSizePrefix(getUtf8Codec(), {pfx_codec})")
-            } else if let IdlType::Vec { vec } = &arg.ty {
-                let item_codec = match item {
-                    Some(codec_item) => ts_codec(&codec_item.ty, target),
-                    None => ts_codec(vec, target),
-                };
-                format!("getArrayCodec({item_codec}, {{ size: {pfx_codec} }})")
-            } else {
-                ts_codec(&arg.ty, target)
-            }
-        }
-        _ => ts_codec(&arg.ty, target),
     }
 }
 
@@ -2266,14 +1583,6 @@ fn scalar_repr_bytes(repr: &ScalarRepr) -> usize {
         "u32" => 4,
         "u64" => 8,
         _ => 4,
-    }
-}
-
-/// Extract prefix byte width from an optional codec on a field/arg.
-fn codec_prefix_bytes(codec: &Option<IdlCodec>) -> usize {
-    match codec {
-        Some(IdlCodec::SizePrefixed { prefix, .. }) => scalar_repr_bytes(prefix),
-        _ => 4, // default u32
     }
 }
 

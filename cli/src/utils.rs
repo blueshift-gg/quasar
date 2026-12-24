@@ -37,7 +37,7 @@ pub fn find_program_crate(config: &QuasarConfig) -> PathBuf {
     let module = config.module_name();
 
     for candidate in
-        [format!("programs/{name}"), format!("programs/{module}"), name.to_string(), module]
+        [format!("programs/{name}"), format!("programs/{module}"), name.clone(), module]
     {
         if Path::new(&candidate).join("src/lib.rs").exists() {
             return PathBuf::from(candidate);
@@ -58,9 +58,9 @@ pub fn find_so(config: &QuasarConfig, include_profile: bool) -> Option<PathBuf> 
 
     let so_names = [format!("{name}.so"), format!("{module}.so"), format!("lib{module}.so")];
 
-    let ws_target = workspace_target_dir();
+    let targets = [PathBuf::from("target"), workspace_target_dir()];
 
-    for base in &[PathBuf::from("target"), ws_target.clone()] {
+    for base in &targets {
         let deploy = base.join("deploy");
         for so_name in &so_names {
             let path = deploy.join(so_name);
@@ -71,7 +71,7 @@ pub fn find_so(config: &QuasarConfig, include_profile: bool) -> Option<PathBuf> 
     }
 
     if include_profile {
-        for base in &[PathBuf::from("target"), ws_target] {
+        for base in &targets {
             let path = base.join("profile").join(format!("{module}.so"));
             if path.exists() {
                 return Some(path);
@@ -85,12 +85,8 @@ pub fn find_so(config: &QuasarConfig, include_profile: bool) -> Option<PathBuf> 
 /// Find a file by name inside `target/deploy/`, checking both local and
 /// workspace target directories.
 pub fn find_in_deploy(filename: &str) -> Option<PathBuf> {
-    let ws_target = workspace_target_dir();
-    for base in &[PathBuf::from("target"), ws_target] {
-        let path = base.join("deploy").join(filename);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    None
+    [PathBuf::from("target"), workspace_target_dir()]
+        .into_iter()
+        .map(|base| base.join("deploy").join(filename))
+        .find(|path| path.exists())
 }

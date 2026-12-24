@@ -13,8 +13,8 @@ impl<'a> InstructionWalker<'a> {
 }
 
 impl Iterator for InstructionWalker<'_> {
-    /// (virtual address, opcode)
-    type Item = (u64, u8);
+    /// Virtual address
+    type Item = u64;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.offset >= self.text.len() {
@@ -22,15 +22,9 @@ impl Iterator for InstructionWalker<'_> {
         }
 
         let addr = self.text_base + self.offset as u64;
-        let opcode = self.text[self.offset];
+        // lddw occupies 2 slots (16 bytes) but counts as 1 instruction
+        self.offset += if self.text[self.offset] == LDDW { 16 } else { 8 };
 
-        if opcode == LDDW {
-            // lddw occupies 2 slots (16 bytes) but counts as 1 instruction
-            self.offset += 16;
-        } else {
-            self.offset += 8;
-        }
-
-        Some((addr, opcode))
+        Some(addr)
     }
 }

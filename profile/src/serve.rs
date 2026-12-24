@@ -18,15 +18,10 @@ pub(crate) fn is_alive(port: u16) -> bool {
 /// Start a background HTTP server that serves static files from `root`.
 ///
 /// Forks a child process that serves files and auto-shuts down after
-/// `idle_secs` of inactivity (no new connections = browser tab closed).
-///
-/// Returns the URL on success.
-pub(crate) fn serve_background(root: &Path, port: u16, program: &str) -> std::io::Result<String> {
+/// 30 seconds of inactivity (no new connections = browser tab closed).
+pub(crate) fn serve_background(root: &Path, port: u16) -> std::io::Result<()> {
     // Try to bind first to fail fast if port is busy
     let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
-    let url = format!("http://127.0.0.1:{port}/?program={program}");
-
-    let root = root.to_path_buf();
 
     // SAFETY: the single-threaded CLI forks before starting server workers;
     // both processes own their listener and path, and the child exits after serving.
@@ -38,26 +33,25 @@ pub(crate) fn serve_background(root: &Path, port: u16, program: &str) -> std::io
         if pid > 0 {
             // Parent drops its listener copy and returns.
             drop(listener);
-            return Ok(url);
+            return Ok(());
         }
         // Child detaches from the parent's process group.
         libc::setsid();
     }
 
     // Child process: serve until idle
-    run_server(listener, &root, 30);
+    run_server(listener, root, 30);
     std::process::exit(0);
 }
 
 /// Blocking serve (for --diff mode which needs to stay alive until Ctrl-C).
 pub(crate) fn serve_blocking(root: &Path, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
-    let root = root.to_path_buf();
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let root = root.clone();
+                let root = root.to_path_buf();
                 thread::spawn(move || handle_connection(stream, &root));
             }
             Err(e) => {

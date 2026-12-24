@@ -1,8 +1,11 @@
 use {
-    super::model::ProgramModel,
+    super::model::{
+        ProgramFeatures, ProgramModel, builtin_defined_primitive, is_string_type,
+        optional_dynamic_inner, type_has_public_key,
+    },
     crate::types::{
-        AccountFlag, Idl, IdlAccountNode, IdlCodec, IdlFieldDef, IdlLayout, IdlPdaSeed,
-        IdlResolver, IdlType,
+        AccountFlag, Idl, IdlAccountNode, IdlCodec, IdlFieldDef, IdlInstruction, IdlLayout,
+        IdlPdaSeed, IdlResolver, IdlType,
     },
     quasar_schema::{
         camel_to_snake, pascal_to_snake, snake_to_pascal,
@@ -58,22 +61,13 @@ pub fn generate_client(idl: &Idl) -> Vec<(String, String)> {
     let type_map: HashMap<String, Vec<IdlFieldDef>> =
         idl.types.iter().map(|td| (td.name.clone(), td.fields.clone())).collect();
 
-    let has_instructions = model.features.has_instructions;
-    let has_state = model.features.has_accounts;
-    let has_events = model.features.has_events;
-    let has_types = model.features.has_types;
-    let has_errors = model.features.has_errors;
-
     // Collect PDA info for pda.rs generation
     let pdas = collect_pdas(idl);
     let has_pdas = has_pdas(idl);
 
-    files.push((
-        "lib.rs".to_string(),
-        emit_lib_rs(idl, has_instructions, has_state, has_events, has_types, has_errors, has_pdas),
-    ));
+    files.push(("lib.rs".to_string(), emit_lib_rs(idl, &model.features, has_pdas)));
 
-    if has_instructions {
+    if model.features.has_instructions {
         let (mod_rs, ix_files) = emit_instructions(idl, &type_map);
         files.push(("instructions/mod.rs".to_string(), mod_rs));
         for (name, content) in ix_files {
@@ -81,7 +75,7 @@ pub fn generate_client(idl: &Idl) -> Vec<(String, String)> {
         }
     }
 
-    if has_state {
+    if model.features.has_accounts {
         let (mod_rs, state_files) = emit_discriminated_module(
             &idl.accounts,
             "account",
@@ -95,7 +89,7 @@ pub fn generate_client(idl: &Idl) -> Vec<(String, String)> {
         }
     }
 
-    if has_events {
+    if model.features.has_events {
         let (mod_rs, event_files) = emit_discriminated_module(
             &idl.events,
             "event",
@@ -109,7 +103,7 @@ pub fn generate_client(idl: &Idl) -> Vec<(String, String)> {
         }
     }
 
-    if has_types {
+    if model.features.has_types {
         let (mod_rs, type_files) = emit_types(&type_map);
         files.push(("types/mod.rs".to_string(), mod_rs));
         for (name, content) in type_files {
@@ -117,7 +111,7 @@ pub fn generate_client(idl: &Idl) -> Vec<(String, String)> {
         }
     }
 
-    if has_errors {
+    if model.features.has_errors {
         files.push(("errors.rs".to_string(), emit_errors(idl)));
     }
 
@@ -139,27 +133,19 @@ pub fn generate_client(idl: &Idl) -> Vec<(String, String)> {
     files
 }
 
-fn emit_lib_rs(
-    idl: &Idl,
-    has_instructions: bool,
-    has_state: bool,
-    has_events: bool,
-    has_types: bool,
-    has_errors: bool,
-    has_pdas: bool,
-) -> String {
+fn emit_lib_rs(idl: &Idl, features: &ProgramFeatures, has_pdas: bool) -> String {
     let mut out = String::new();
     out.push_str("pub mod dynamic;\nuse solana_address::Address;\n\n");
 
     writeln!(out, "pub const ID: Address = solana_address::address!(\"{}\");", idl.address)
         .expect("write to String");
 
-    let modules: &[(&str, bool)] = &[
-        ("instructions", has_instructions),
-        ("state", has_state),
-        ("events", has_events),
-        ("types", has_types),
-        ("errors", has_errors),
+    let modules = [
+        ("instructions", features.has_instructions),
+        ("state", features.has_accounts),
+        ("events", features.has_events),
+        ("types", features.has_types),
+        ("errors", features.has_errors),
         ("pda", has_pdas),
     ];
 
@@ -185,7 +171,6 @@ fn emit_instructions(
     type_map: &HashMap<String, Vec<IdlFieldDef>>,
 ) -> (String, Vec<(String, String)>) {
     let mut mod_rs = String::new();
-    let mut ix_files: Vec<(String, String)> = Vec::new();
 
     // Scan all instruction arg types for imports needed by mod.rs
     let mut needs_dyn_string = false;
@@ -194,7 +179,7 @@ fn emit_instructions(
     for ix in &idl.instructions {
         for arg in &ix.args {
             collect_wrapper_needs(&arg.ty, &arg.codec, &mut needs_dyn_string, &mut needs_dyn_vec);
-            if field_needs_address(&arg.ty) {
+            if type_has_public_key(&arg.ty) {
                 needs_address = true;
             }
         }
@@ -229,20 +214,15 @@ fn emit_instructions(
         if ix.args.is_empty() {
             writeln!(mod_rs, "    {pascal},").expect("write to String");
         } else {
-            write!(mod_rs, "    {pascal} {{ ").expect("write to String");
-            for (i, arg) in ix.args.iter().enumerate() {
-                if i > 0 {
-                    write!(mod_rs, ", ").expect("write to String");
-                }
-                write!(
-                    mod_rs,
-                    "{}: {}",
-                    camel_to_snake(&arg.name),
-                    rust_field_type(&arg.ty, &arg.codec)
-                )
-                .expect("write to String");
-            }
-            writeln!(mod_rs, " }},").expect("write to String");
+            let fields: Vec<String> = ix
+                .args
+                .iter()
+                .map(|arg| {
+                    let ty = rust_field_type(&arg.ty, &arg.codec);
+                    format!("{}: {ty}", camel_to_snake(&arg.name))
+                })
+                .collect();
+            writeln!(mod_rs, "    {pascal} {{ {} }},", fields.join(", ")).expect("write to String");
         }
     }
     mod_rs.push_str("}\n\n");
@@ -316,21 +296,7 @@ fn emit_instructions(
                             .expect("write to String");
                     } else {
                         let pfx = dynamic_prefix_bytes_from_codec(&arg.codec);
-                        writeln!(mod_rs, "            let {name}_len = {{")
-                            .expect("write to String");
-                        writeln!(mod_rs, "                let mut buf = [0u8; 8];")
-                            .expect("write to String");
-                        writeln!(
-                            mod_rs,
-                            "                buf[..{pfx}].copy_from_slice(&payload[offset..offset \
-                             + {pfx}]);"
-                        )
-                        .expect("write to String");
-                        writeln!(mod_rs, "                offset += {pfx};")
-                            .expect("write to String");
-                        writeln!(mod_rs, "                u64::from_le_bytes(buf) as usize")
-                            .expect("write to String");
-                        mod_rs.push_str("            };\n");
+                        emit_len_read(&mut mod_rs, &name, pfx, "            ");
                     }
                 }
 
@@ -340,28 +306,15 @@ fn emit_instructions(
                     let rty = rust_field_type(&arg.ty, &arg.codec);
                     if let Some(inner) = optional_dynamic_inner(&arg.ty) {
                         let pfx = dynamic_prefix_bytes_from_codec(&arg.codec);
-                        if is_dynamic_string(inner) {
-                            writeln!(
-                                mod_rs,
-                                "            let {name}: {rty} = if {name}_tag == 0 {{"
-                            )
+                        writeln!(mod_rs, "            let {name}: {rty} = if {name}_tag == 0 {{")
                             .expect("write to String");
-                            mod_rs.push_str("                None\n");
-                            mod_rs.push_str("            } else {\n");
-                            writeln!(mod_rs, "                let {name}_len = {{")
-                                .expect("write to String");
-                            mod_rs.push_str("                    let mut buf = [0u8; 8];\n");
-                            writeln!(
-                                mod_rs,
-                                "                    \
-                                 buf[..{pfx}].copy_from_slice(&payload[offset..offset + {pfx}]);"
-                            )
-                            .expect("write to String");
-                            writeln!(mod_rs, "                    offset += {pfx};")
-                                .expect("write to String");
-                            mod_rs
-                                .push_str("                    u64::from_le_bytes(buf) as usize\n");
-                            mod_rs.push_str("                };\n");
+                        mod_rs.push_str("                None\n");
+                        mod_rs.push_str("            } else {\n");
+                        emit_len_read(&mut mod_rs, &name, pfx, "                ");
+                        if let Some(item) = vec_inner_type(inner) {
+                            emit_items_read(&mut mod_rs, &name, item);
+                            mod_rs.push_str("                Some(items.into())\n");
+                        } else {
                             writeln!(
                                 mod_rs,
                                 "                let value = payload[offset..offset + \
@@ -371,53 +324,9 @@ fn emit_instructions(
                             writeln!(mod_rs, "                offset += {name}_len;")
                                 .expect("write to String");
                             mod_rs.push_str("                Some(value)\n");
-                            mod_rs.push_str("            };\n");
-                        } else if let Some(vec_inner) = vec_inner_type(inner) {
-                            let item_ty = rust_field_type(vec_inner, &None);
-                            writeln!(
-                                mod_rs,
-                                "            let {name}: {rty} = if {name}_tag == 0 {{"
-                            )
-                            .expect("write to String");
-                            mod_rs.push_str("                None\n");
-                            mod_rs.push_str("            } else {\n");
-                            writeln!(mod_rs, "                let {name}_len = {{")
-                                .expect("write to String");
-                            mod_rs.push_str("                    let mut buf = [0u8; 8];\n");
-                            writeln!(
-                                mod_rs,
-                                "                    \
-                                 buf[..{pfx}].copy_from_slice(&payload[offset..offset + {pfx}]);"
-                            )
-                            .expect("write to String");
-                            writeln!(mod_rs, "                    offset += {pfx};")
-                                .expect("write to String");
-                            mod_rs
-                                .push_str("                    u64::from_le_bytes(buf) as usize\n");
-                            mod_rs.push_str("                };\n");
-                            writeln!(
-                                mod_rs,
-                                "                let mut items = Vec::with_capacity({name}_len);"
-                            )
-                            .expect("write to String");
-                            writeln!(mod_rs, "                for _ in 0..{name}_len {{")
-                                .expect("write to String");
-                            writeln!(
-                                mod_rs,
-                                "                    let item: {item_ty} = \
-                                 wincode::deserialize(&payload[offset..]).ok()?;"
-                            )
-                            .expect("write to String");
-                            mod_rs.push_str(
-                                "                    offset += \
-                                 wincode::serialized_size(&item).ok()? as usize;\n",
-                            );
-                            mod_rs.push_str("                    items.push(item);\n");
-                            mod_rs.push_str("                }\n");
-                            mod_rs.push_str("                Some(items.into())\n");
-                            mod_rs.push_str("            };\n");
                         }
-                    } else if is_dynamic_string(&arg.ty) {
+                        mod_rs.push_str("            };\n");
+                    } else if is_string_type(&arg.ty) {
                         writeln!(
                             mod_rs,
                             "            let {name}: {rty} = payload[offset..offset + \
@@ -426,31 +335,10 @@ fn emit_instructions(
                         .expect("write to String");
                         writeln!(mod_rs, "            offset += {name}_len;")
                             .expect("write to String");
-                    } else if is_dynamic_vec(&arg.ty) {
-                        let item_ty = rust_field_type(vec_inner_type(&arg.ty).unwrap(), &None);
+                    } else if let Some(item) = vec_inner_type(&arg.ty) {
                         writeln!(mod_rs, "            let {name}: {rty} = {{")
                             .expect("write to String");
-                        writeln!(
-                            mod_rs,
-                            "                let mut items = Vec::with_capacity({name}_len);"
-                        )
-                        .expect("write to String");
-                        writeln!(mod_rs, "                for _ in 0..{name}_len {{")
-                            .expect("write to String");
-                        writeln!(
-                            mod_rs,
-                            "                    let item: {item_ty} = \
-                             wincode::deserialize(&payload[offset..]).ok()?;"
-                        )
-                        .expect("write to String");
-                        writeln!(
-                            mod_rs,
-                            "                    offset += wincode::serialized_size(&item).ok()? \
-                             as usize;"
-                        )
-                        .expect("write to String");
-                        mod_rs.push_str("                    items.push(item);\n");
-                        mod_rs.push_str("                }\n");
+                        emit_items_read(&mut mod_rs, &name, item);
                         mod_rs.push_str("                items.into()\n");
                         mod_rs.push_str("            };\n");
                     }
@@ -489,15 +377,13 @@ fn emit_instructions(
                 }
             }
 
-            write!(mod_rs, "            Some(ProgramInstruction::{pascal} {{ ")
-                .expect("write to String");
-            for (i, arg) in ix.args.iter().enumerate() {
-                if i > 0 {
-                    write!(mod_rs, ", ").expect("write to String");
-                }
-                write!(mod_rs, "{}", camel_to_snake(&arg.name)).expect("write to String");
-            }
-            mod_rs.push_str(" })\n");
+            let names: Vec<String> = ix.args.iter().map(|arg| camel_to_snake(&arg.name)).collect();
+            writeln!(
+                mod_rs,
+                "            Some(ProgramInstruction::{pascal} {{ {} }})",
+                names.join(", ")
+            )
+            .expect("write to String");
             mod_rs.push_str("        }\n");
         }
     }
@@ -507,17 +393,61 @@ fn emit_instructions(
     mod_rs.push_str("}\n");
 
     // Individual instruction files
-    for ix in &idl.instructions {
-        let snake = camel_to_snake(&ix.name);
-        let content = emit_single_instruction(ix, type_map);
-        ix_files.push((snake, content));
-    }
+    let ix_files = idl
+        .instructions
+        .iter()
+        .map(|ix| (camel_to_snake(&ix.name), emit_single_instruction(ix, type_map)))
+        .collect();
 
     (mod_rs, ix_files)
 }
 
+/// Emit the read of a `pfx`-byte length into `{name}_len`.
+fn emit_len_read(out: &mut String, name: &str, pfx: usize, pad: &str) {
+    writeln!(
+        out,
+        "{pad}let {name}_len = {{
+{pad}    let mut buf = [0u8; 8];
+{pad}    buf[..{pfx}].copy_from_slice(&payload[offset..offset + {pfx}]);
+{pad}    offset += {pfx};
+{pad}    u64::from_le_bytes(buf) as usize
+{pad}}};"
+    )
+    .expect("write to String");
+}
+
+/// Emit the read of `{name}_len` items into `items`.
+fn emit_items_read(out: &mut String, name: &str, item: &IdlType) {
+    let item_ty = rust_field_type(item, &None);
+    writeln!(
+        out,
+        "                let mut items = Vec::with_capacity({name}_len);
+                for _ in 0..{name}_len {{
+                    let item: {item_ty} = wincode::deserialize(&payload[offset..]).ok()?;
+                    offset += wincode::serialized_size(&item).ok()? as usize;
+                    items.push(item);
+                }}"
+    )
+    .expect("write to String");
+}
+
+/// Emit the write of a dynamic field's bytes or items, without its length.
+fn emit_payload_write(out: &mut String, value: &str, ty: &IdlType, pad: &str) {
+    if is_string_type(ty) {
+        writeln!(out, "{pad}data.extend_from_slice({value}.as_bytes());").expect("write to String");
+    } else if is_dynamic_vec(ty) {
+        writeln!(
+            out,
+            "{pad}for item in {value}.iter() {{
+{pad}    wincode::serialize_into(&mut data, item).expect(\"serialization into Vec<u8> is infallible\");
+{pad}}}"
+        )
+        .expect("write to String");
+    }
+}
+
 fn emit_single_instruction(
-    ix: &crate::types::IdlInstruction,
+    ix: &IdlInstruction,
     type_map: &HashMap<String, Vec<IdlFieldDef>>,
 ) -> String {
     let mut out = String::new();
@@ -532,7 +462,7 @@ fn emit_single_instruction(
     out.push_str("use solana_instruction::{AccountMeta, Instruction};\n");
     out.push_str("use crate::ID;\n");
 
-    let args_need_address = ix.args.iter().any(|arg| field_needs_address(&arg.ty));
+    let args_need_address = ix.args.iter().any(|arg| type_has_public_key(&arg.ty));
     if !args_need_address && !ix.accounts.is_empty() {
         out.push_str("use solana_address::Address;\n");
     }
@@ -631,49 +561,18 @@ fn emit_single_instruction(
                 let name = camel_to_snake(&arg.name);
                 if let Some(inner) = optional_dynamic_inner(&arg.ty) {
                     let pfx = dynamic_prefix_bytes_from_codec(&arg.codec);
-                    if is_dynamic_string(inner) {
-                        writeln!(out, "        if let Some(value) = &ix.{name} {{")
-                            .expect("write to String");
-                        writeln!(
-                            out,
-                            "            data.extend_from_slice(&(value.len() as \
-                             u64).to_le_bytes()[..{pfx}]);"
-                        )
-                        .expect("write to String");
-                        out.push_str("            data.extend_from_slice(value.as_bytes());\n");
-                        out.push_str("        }\n");
-                    } else if vec_inner_type(inner).is_some() {
-                        writeln!(out, "        if let Some(value) = &ix.{name} {{")
-                            .expect("write to String");
-                        writeln!(
-                            out,
-                            "            data.extend_from_slice(&(value.len() as \
-                             u64).to_le_bytes()[..{pfx}]);"
-                        )
-                        .expect("write to String");
-                        out.push_str("            for item in value.iter() {\n");
-                        writeln!(
-                            out,
-                            "                wincode::serialize_into(&mut data, \
-                             item).expect(\"serialization into Vec<u8> is infallible\");"
-                        )
-                        .expect("write to String");
-                        out.push_str("            }\n");
-                        out.push_str("        }\n");
-                    }
-                } else if is_dynamic_string(&arg.ty) {
-                    writeln!(out, "        data.extend_from_slice(ix.{name}.as_bytes());")
-                        .expect("write to String");
-                } else if is_dynamic_vec(&arg.ty) {
-                    writeln!(out, "        for item in ix.{name}.iter() {{")
+                    writeln!(out, "        if let Some(value) = &ix.{name} {{")
                         .expect("write to String");
                     writeln!(
                         out,
-                        "            wincode::serialize_into(&mut data, \
-                         item).expect(\"serialization into Vec<u8> is infallible\");"
+                        "            data.extend_from_slice(&(value.len() as \
+                         u64).to_le_bytes()[..{pfx}]);"
                     )
                     .expect("write to String");
+                    emit_payload_write(&mut out, "value", inner, "            ");
                     out.push_str("        }\n");
+                } else {
+                    emit_payload_write(&mut out, &format!("ix.{name}"), &arg.ty, "        ");
                 }
             }
         } else if !dyn_args.is_empty() {
@@ -687,20 +586,7 @@ fn emit_single_instruction(
                      u64).to_le_bytes()[..{pfx}]);"
                 )
                 .expect("write to String");
-                if is_dynamic_string(&arg.ty) {
-                    writeln!(out, "        data.extend_from_slice(ix.{name}.as_bytes());")
-                        .expect("write to String");
-                } else if is_dynamic_vec(&arg.ty) {
-                    writeln!(out, "        for item in ix.{name}.iter() {{")
-                        .expect("write to String");
-                    writeln!(
-                        out,
-                        "            wincode::serialize_into(&mut data, \
-                         item).expect(\"serialization into Vec<u8> is infallible\");"
-                    )
-                    .expect("write to String");
-                    out.push_str("        }\n");
-                }
+                emit_payload_write(&mut out, &format!("ix.{name}"), &arg.ty, "        ");
             }
         }
     }
@@ -750,7 +636,6 @@ fn emit_discriminated_module<T: DiscriminatedItem>(
     type_map: &HashMap<String, Vec<IdlFieldDef>>,
 ) -> (String, Vec<(String, String)>) {
     let mut mod_rs = String::new();
-    let mut item_files: Vec<(String, String)> = Vec::new();
 
     let has_fields = |item: &T| type_map.get(item.name()).is_some_and(|f| !f.is_empty());
 
@@ -825,15 +710,19 @@ fn emit_discriminated_module<T: DiscriminatedItem>(
     mod_rs.push_str("}\n");
 
     // Individual files
-    for item in &with_fields {
-        let snake = pascal_to_snake(item.name());
-        let fields = type_map
-            .get(item.name())
-            .expect("invariant: with_fields only contains items present in type_map");
-        let content =
-            emit_single_state_or_event(item.name(), item.discriminator(), fields, kind, type_map);
-        item_files.push((snake, content));
-    }
+    let item_files = with_fields
+        .iter()
+        .map(|item| {
+            let content = emit_single_state_or_event(
+                item.name(),
+                item.discriminator(),
+                &type_map[item.name()],
+                kind,
+                type_map,
+            );
+            (pascal_to_snake(item.name()), content)
+        })
+        .collect();
 
     (mod_rs, item_files)
 }
@@ -881,7 +770,6 @@ fn emit_single_state_or_event(
 
 fn emit_types(type_map: &HashMap<String, Vec<IdlFieldDef>>) -> (String, Vec<(String, String)>) {
     let mut mod_rs = String::new();
-    let mut type_files: Vec<(String, String)> = Vec::new();
 
     // Sort for deterministic output
     let mut type_names: Vec<&String> = type_map.keys().collect();
@@ -897,12 +785,12 @@ fn emit_types(type_map: &HashMap<String, Vec<IdlFieldDef>>) -> (String, Vec<(Str
         writeln!(mod_rs, "pub use {snake}::*;").expect("write to String");
     }
 
-    for type_name in &type_names {
-        let fields = &type_map[*type_name];
-        let snake = pascal_to_snake(type_name);
-        let content = emit_single_type(type_name, fields, type_map);
-        type_files.push((snake, content));
-    }
+    let type_files = type_names
+        .iter()
+        .map(|name| {
+            (pascal_to_snake(name), emit_single_type(name, &type_map[name.as_str()], type_map))
+        })
+        .collect();
 
     (mod_rs, type_files)
 }
@@ -1167,8 +1055,7 @@ fn rust_pda_arg_seed_setup(path: &str, ty: &IdlType) -> Option<String> {
     let name = camel_to_snake(path);
     let var = rust_pda_arg_seed_var(path);
     match pda_scalar_type(ty) {
-        Some("bool") => Some(format!("    let {var} = [{name} as u8];\n")),
-        Some("u8" | "i8") => Some(format!("    let {var} = [{name} as u8];\n")),
+        Some("bool" | "u8" | "i8") => Some(format!("    let {var} = [{name} as u8];\n")),
         Some("u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "u128" | "i128") => {
             Some(format!("    let {var} = {name}.to_le_bytes();\n"))
         }
@@ -1196,20 +1083,7 @@ fn rust_pda_arg_seed_var(path: &str) -> String {
 fn pda_scalar_type(ty: &IdlType) -> Option<&str> {
     match ty {
         IdlType::Primitive(p) => Some(p),
-        IdlType::Defined { defined } => match defined.name.as_str() {
-            "PodBool" => Some("bool"),
-            "PodU8" => Some("u8"),
-            "PodI8" => Some("i8"),
-            "PodU16" => Some("u16"),
-            "PodI16" => Some("i16"),
-            "PodU32" => Some("u32"),
-            "PodI32" => Some("i32"),
-            "PodU64" => Some("u64"),
-            "PodI64" => Some("i64"),
-            "PodU128" => Some("u128"),
-            "PodI128" => Some("i128"),
-            _ => None,
-        },
+        IdlType::Defined { defined } => builtin_defined_primitive(&defined.name),
         _ => None,
     }
 }
@@ -1218,12 +1092,7 @@ fn pda_scalar_type(ty: &IdlType) -> Option<&str> {
 /// SizePrefixed codec). These require compact wire-format handling.
 fn is_direct_dynamic(ty: &IdlType, codec: &Option<IdlCodec>) -> bool {
     matches!(codec, Some(IdlCodec::SizePrefixed { .. }))
-        && (is_dynamic_string(ty) || is_dynamic_vec(ty) || optional_dynamic_inner(ty).is_some())
-}
-
-/// Check if the type represents a dynamic string.
-fn is_dynamic_string(ty: &IdlType) -> bool {
-    matches!(ty, IdlType::Primitive(p) if p == "string")
+        && (is_string_type(ty) || is_dynamic_vec(ty) || optional_dynamic_inner(ty).is_some())
 }
 
 /// Check if the type represents a dynamic vec.
@@ -1239,29 +1108,11 @@ fn vec_inner_type(ty: &IdlType) -> Option<&IdlType> {
     }
 }
 
-fn optional_dynamic_inner(ty: &IdlType) -> Option<&IdlType> {
-    match ty {
-        IdlType::Option { option }
-            if is_dynamic_string(option) || matches!(**option, IdlType::Vec { .. }) =>
-        {
-            Some(option)
-        }
-        _ => None,
-    }
-}
-
 /// Return the byte-width of the length prefix from codec info.
 fn dynamic_prefix_bytes_from_codec(codec: &Option<IdlCodec>) -> usize {
-    if let Some(IdlCodec::SizePrefixed { prefix, .. }) = codec {
-        match prefix.ty.as_str() {
-            "u8" => 1,
-            "u16" => 2,
-            "u32" => 4,
-            "u64" => 8,
-            _ => 2,
-        }
-    } else {
-        2 // default
+    match codec {
+        Some(codec @ IdlCodec::SizePrefixed { .. }) => codec.prefix_bytes(),
+        _ => 2,
     }
 }
 
@@ -1277,7 +1128,7 @@ fn emit_field_imports<'a>(
     let mut needs_dyn_vec = false;
     for (ty, codec) in types {
         collect_wrapper_needs(ty, codec, &mut needs_dyn_string, &mut needs_dyn_vec);
-        if field_needs_address(ty) {
+        if type_has_public_key(ty) {
             needs_address = true;
         }
         emit_type_use_imports(out, ty, type_map);
@@ -1372,22 +1223,22 @@ fn emit_manual_impls(
     }
     // Dynamic data sizes
     for (field_name, _, idl_f) in &dyn_fields {
-        if is_dynamic_string(&idl_f.ty) {
+        if is_string_type(&idl_f.ty) {
             write!(out, "\n            + src.{field_name}.len()").expect("write to String");
         } else if is_dynamic_vec(&idl_f.ty) {
             let item_ty = rust_field_type(vec_inner_type(&idl_f.ty).unwrap(), &None);
-            write!(out, "\n            + {{").expect("write to String");
-            write!(out, "\n                let mut s = 0usize;").expect("write to String");
-            write!(out, "\n                for item in src.{field_name}.iter() {{")
-                .expect("write to String");
             write!(
                 out,
-                "\n                    s += <{item_ty} as SchemaWrite<C>>::size_of(item)?;"
+                "
+            + {{
+                let mut s = 0usize;
+                for item in src.{field_name}.iter() {{
+                    s += <{item_ty} as SchemaWrite<C>>::size_of(item)?;
+                }}
+                s
+            }}"
             )
             .expect("write to String");
-            write!(out, "\n                }}").expect("write to String");
-            write!(out, "\n                s").expect("write to String");
-            write!(out, "\n            }}").expect("write to String");
         }
     }
     out.push_str(")\n");
@@ -1419,7 +1270,7 @@ fn emit_manual_impls(
 
         // Phase 3: tail data
         for (field_name, _, idl_f) in &dyn_fields {
-            if is_dynamic_string(&idl_f.ty) {
+            if is_string_type(&idl_f.ty) {
                 writeln!(out, "        writer.write(src.{field_name}.as_bytes())?;")
                     .expect("write to String");
             } else if is_dynamic_vec(&idl_f.ty) {
@@ -1510,7 +1361,7 @@ fn emit_manual_impls(
 
         // Phase 3: tail data
         for (field_name, field_type, idl_f) in &dyn_fields {
-            if is_dynamic_string(&idl_f.ty) {
+            if is_string_type(&idl_f.ty) {
                 writeln!(
                     out,
                     "        let {field_name}: {field_type} = \
@@ -1563,46 +1414,23 @@ fn rust_field_type(ty: &IdlType, codec: &Option<IdlCodec>) -> String {
     match ty {
         IdlType::Primitive(p) => match p.as_str() {
             "pubkey" => "Address".to_string(),
-            "string" => {
-                // If codec is SizePrefixed, use DynString<PrefixType>
-                if let Some(IdlCodec::SizePrefixed { prefix, .. }) = codec {
-                    let pfx_bytes = match prefix.ty.as_str() {
-                        "u8" => 1,
-                        "u16" => 2,
-                        "u32" => 4,
-                        "u64" => 8,
-                        _ => 2,
-                    };
-                    prefix_generic("DynString", pfx_bytes)
-                } else {
-                    "String".to_string()
-                }
+            "string" if matches!(codec, Some(IdlCodec::SizePrefixed { .. })) => {
+                format!("DynString<{}>", prefix_rust_type(dynamic_prefix_bytes_from_codec(codec)))
             }
+            "string" => "String".to_string(),
             other => other.to_string(),
         },
         IdlType::Option { option } => {
-            if matches!(codec, Some(IdlCodec::SizePrefixed { .. }))
-                && optional_dynamic_inner(ty).is_some()
-            {
-                format!("Option<{}>", rust_field_type(option, codec))
-            } else {
-                format!("Option<{}>", rust_field_type(option, &None))
-            }
+            // Only a string or vec directly inside the option takes the codec.
+            let codec = if optional_dynamic_inner(ty).is_some() { codec } else { &None };
+            format!("Option<{}>", rust_field_type(option, codec))
         }
         IdlType::Vec { vec } => {
-            // If codec is SizePrefixed, use DynVec<Inner, PrefixType>
-            if let Some(IdlCodec::SizePrefixed { prefix, .. }) = codec {
-                let pfx_bytes = match prefix.ty.as_str() {
-                    "u8" => 1,
-                    "u16" => 2,
-                    "u32" => 4,
-                    "u64" => 8,
-                    _ => 2,
-                };
-                let inner = rust_field_type(vec, &None);
-                format!("DynVec<{}, {}>", inner, prefix_rust_type(pfx_bytes))
+            let inner = rust_field_type(vec, &None);
+            if matches!(codec, Some(IdlCodec::SizePrefixed { .. })) {
+                let prefix = prefix_rust_type(dynamic_prefix_bytes_from_codec(codec));
+                format!("DynVec<{inner}, {prefix}>")
             } else {
-                let inner = rust_field_type(vec, &None);
                 format!("Vec<{inner}>")
             }
         }
@@ -1611,15 +1439,8 @@ fn rust_field_type(ty: &IdlType, codec: &Option<IdlCodec>) -> String {
             format!("[{inner_ty}; {size}]")
         }
         IdlType::Defined { defined } => defined.name.clone(),
-        IdlType::Generic { generic } => {
-            // For now, just use the generic name as-is
-            generic.clone()
-        }
+        IdlType::Generic { generic } => generic.clone(),
     }
-}
-
-fn prefix_generic(wrapper: &str, prefix_bytes: usize) -> String {
-    format!("{}<{}>", wrapper, prefix_rust_type(prefix_bytes))
 }
 
 fn prefix_rust_type(prefix_bytes: usize) -> &'static str {
@@ -1639,11 +1460,8 @@ fn collect_wrapper_needs(
 ) {
     match ty {
         IdlType::Option { option } => {
-            if optional_dynamic_inner(ty).is_some() {
-                collect_wrapper_needs(option, codec, needs_dyn_string, needs_dyn_vec)
-            } else {
-                collect_wrapper_needs(option, &None, needs_dyn_string, needs_dyn_vec)
-            }
+            let codec = if optional_dynamic_inner(ty).is_some() { codec } else { &None };
+            collect_wrapper_needs(option, codec, needs_dyn_string, needs_dyn_vec);
         }
         IdlType::Primitive(p) if p == "string" => {
             if matches!(codec, Some(IdlCodec::SizePrefixed { .. })) {
@@ -1657,16 +1475,6 @@ fn collect_wrapper_needs(
             collect_wrapper_needs(vec, &None, needs_dyn_string, needs_dyn_vec);
         }
         _ => {}
-    }
-}
-
-fn field_needs_address(ty: &IdlType) -> bool {
-    match ty {
-        IdlType::Primitive(p) => p == "pubkey",
-        IdlType::Option { option } => field_needs_address(option),
-        IdlType::Vec { vec } => field_needs_address(vec),
-        IdlType::Array { array: (inner, _) } => field_needs_address(inner),
-        _ => false,
     }
 }
 

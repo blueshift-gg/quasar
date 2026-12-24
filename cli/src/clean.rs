@@ -24,7 +24,7 @@ pub fn run(all: bool) -> CliResult {
             // Preserve keypair files because losing one changes the program address.
             clean_deploy_dir()?;
         } else {
-            fs::remove_dir_all(Path::new(dir))?;
+            fs::remove_dir_all(dir)?;
         }
     }
 
@@ -35,11 +35,7 @@ pub fn run(all: bool) -> CliResult {
         if deploy.exists() {
             for entry in fs::read_dir(deploy)? {
                 let path = entry?.path();
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with("-keypair.json"))
-                {
+                if is_keypair(&path) {
                     keypairs.push((path.clone(), fs::read(path)?));
                 }
             }
@@ -63,15 +59,16 @@ pub fn run(all: bool) -> CliResult {
     Ok(())
 }
 
+fn is_keypair(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-keypair.json"))
+}
+
 /// Remove everything in target/deploy/ except keypair files.
 fn clean_deploy_dir() -> Result<(), std::io::Error> {
     let deploy = Path::new("target/deploy");
     for entry in fs::read_dir(deploy)?.flatten() {
         let path = entry.path();
-        let is_keypair =
-            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-keypair.json"));
-
-        if !is_keypair {
+        if !is_keypair(&path) {
             if path.is_dir() {
                 fs::remove_dir_all(&path)?;
             } else {

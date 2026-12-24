@@ -27,18 +27,15 @@ pub(super) fn ensure_lockfile(sp: &indicatif::ProgressBar) -> Result<(), CliErro
     let lock_path = Path::new("Cargo.lock");
     let lock_exists = lock_path.exists();
 
-    let needs_refresh = if lock_exists {
-        fs::metadata(lock_path).and_then(|m| m.modified()).ok().is_none_or(|lock_t| {
-            workspace_manifest_paths().map_or(true, |paths| {
+    let needs_refresh = !lock_exists
+        || fs::metadata(lock_path).and_then(|m| m.modified()).ok().is_none_or(|lock_t| {
+            workspace_manifest_paths().is_none_or(|paths| {
                 paths
                     .into_iter()
                     .filter_map(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
                     .any(|manifest_t| manifest_t > lock_t)
             })
-        })
-    } else {
-        true
-    };
+        });
 
     if !needs_refresh {
         return Ok(());
@@ -52,19 +49,17 @@ pub(super) fn ensure_lockfile(sp: &indicatif::ProgressBar) -> Result<(), CliErro
 
     let failed = match result {
         Ok(o) if o.status.success() => return Ok(()),
-        Ok(o) => Some(String::from_utf8_lossy(&o.stderr).to_string()),
-        Err(e) => Some(e.to_string()),
+        Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+        Err(e) => e.to_string(),
     };
 
     if !lock_exists {
         sp.finish_and_clear();
         let mut message = String::from("failed to generate Cargo.lock");
-        if let Some(msg) = &failed {
-            let trimmed = msg.trim();
-            if !trimmed.is_empty() {
-                message.push('\n');
-                message.push_str(trimmed);
-            }
+        let failed = failed.trim();
+        if !failed.is_empty() {
+            message.push('\n');
+            message.push_str(failed);
         }
         message.push_str(
             "\n\nThe Solana toolchain bundles an older cargo that cannot resolve\nsome newer \
@@ -86,37 +81,23 @@ pub(super) fn missing_sbpf_linker() -> CliError {
     )
 }
 
-fn workspace_manifest_paths() -> Result<Vec<PathBuf>, String> {
+fn workspace_manifest_paths() -> Option<Vec<PathBuf>> {
     let output = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .output()
-        .map_err(|e| e.to_string())?;
+        .ok()
+        .filter(|output| output.status.success())?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = stderr.trim();
-        return Err(if message.is_empty() {
-            "cargo metadata failed".to_string()
-        } else {
-            message.to_string()
-        });
-    }
-
-    let metadata: CargoMetadata =
-        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout).ok()?;
     let workspace_members: HashSet<_> = metadata.workspace_members.into_iter().collect();
-    let mut manifests: Vec<PathBuf> = metadata
-        .packages
-        .into_iter()
-        .filter(|pkg| workspace_members.contains(&pkg.id))
-        .map(|pkg| pkg.manifest_path)
-        .collect();
-
-    manifests.sort();
-    manifests.dedup();
-    Ok(manifests)
+    Some(
+        metadata
+            .packages
+            .into_iter()
+            .filter(|pkg| workspace_members.contains(&pkg.id))
+            .map(|pkg| pkg.manifest_path)
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]
