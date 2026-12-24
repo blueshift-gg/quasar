@@ -2,7 +2,8 @@
 //! into typed accounts, and gives handlers the effects they may perform.
 //!
 //! `#[inline(always)]` marks the hot path. Each one was measured on the
-//! vault benchmark, and `make bench-check` fails if removing one costs.
+//! benchmarks in `bench/RESULTS.md`, and `make bench-check` fails if removing
+//! one costs.
 #![no_std]
 
 // Account fields name `String` and `Vec`, and zeropod reads them in place:

@@ -43,8 +43,8 @@ A by `take`.
 
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 21003 | 22878 | 10598 | 28304 |
-| the same, built with `debug` | 22057 | 23992 | 11174 | 90952 |
+| Quasar, this repository | 20969 | 22747 | 10505 | 27896 |
+| the same, built with `debug` | 22051 | 23963 | 11151 | 90712 |
 | Quasar master (b0de7db) | 21002 | 22872 | 10574 | 41584 |
 
 ## Multisig
@@ -55,7 +55,7 @@ sizes the configuration to its content.
 
 | Implementation | create (CU) | deposit (CU) | execute (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 2023 | 1958 | 2372 | 23672 |
+| Quasar, this repository | 2023 | 1958 | 2331 | 23728 |
 | Quasar master (b0de7db) | 3347 | 1948 | 2436 | 26440 |
 
 ## AMM
@@ -66,8 +66,8 @@ LP mint; the deposit is the first.
 
 | Implementation | initialize (CU) | deposit (CU) | swap (CU) | withdraw (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|---:|
-| Quasar, this repository | 20016 | 17720 | 12066 | 17914 | 42240 |
-| the same, built with `debug` | 21224 | 19004 | 12953 | 19145 | 112000 |
+| Quasar, this repository | 20040 | 17510 | 11914 | 17701 | 43912 |
+| the same, built with `debug` | 21224 | 18963 | 12920 | 19100 | 112184 |
 
 ## On p-token
 
@@ -79,7 +79,7 @@ do associated token accounts go through it.
 
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
-| Quasar, this repository | 8558 | 6913 | 3139 | 28304 |
+| Quasar, this repository | 8524 | 6782 | 3046 | 27896 |
 | Quasar master (b0de7db) | 8557 | 6907 | 3115 | 41584 |
 
 What each instruction's compute units go to: the programs it calls, the
@@ -88,9 +88,9 @@ instruction, and what is left: the program's own code and its syscalls.
 
 | Instruction | total | called programs | calls | calls (CU) | System | left |
 |---|---:|---:|---:|---:|---:|---:|
-| Quasar, this repository, make | 8558 | 576 | 6 | 5676 | 450 | 1856 |
-| Quasar, this repository, take | 6913 | 528 | 5 | 4730 | 150 | 1505 |
-| Quasar, this repository, refund | 3139 | 201 | 2 | 1892 | 0 | 1046 |
+| Quasar, this repository, make | 8524 | 576 | 6 | 5676 | 450 | 1822 |
+| Quasar, this repository, take | 6782 | 528 | 5 | 4730 | 150 | 1374 |
+| Quasar, this repository, refund | 3046 | 201 | 2 | 1892 | 0 | 953 |
 | Quasar master (b0de7db), make | 8557 | 576 | 6 | 5676 | 450 | 1855 |
 | Quasar master (b0de7db), take | 6907 | 528 | 5 | 4730 | 150 | 1499 |
 | Quasar master (b0de7db), refund | 3115 | 201 | 2 | 1892 | 0 | 1022 |
