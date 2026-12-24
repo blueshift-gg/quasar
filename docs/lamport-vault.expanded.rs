@@ -89,11 +89,7 @@ pub struct Deposit {
 }
 const _: () = {
     ::quasar_lang::field::required(
-        &[
-            <Signer as ::quasar_lang::field::Field>::INFO,
-            <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::field::Field>::INFO,
-            <Program<SystemProgram> as ::quasar_lang::field::Field>::INFO,
-        ],
+        <Deposit as ::quasar_lang::context::Accounts<()>>::FIELDS,
     );
     ::quasar_lang::field::not_pda::<Signer>();
     ::quasar_lang::field::not_remaining::<Pda<UncheckedAccount, VaultPda>>();
@@ -103,60 +99,11 @@ impl Deposit {
     /// What the instruction checks of each account `cpi_accounts`
     /// takes, so a handler that always calls it need not.
     pub const ENFORCES: ::quasar_lang::cpi::Enforces = &[
-        ::quasar_lang::cpi::Argument::checked(
-            &[
-                ::quasar_lang::cpi::enforced(
-                    <Signer as ::quasar_lang::field::Field>::CHECK,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    <Signer as ::quasar_lang::field::Field>::SIGNS,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    ::core::option::Option::Some(::quasar_lang::cpi::MUTABLE_CHECK),
-                    ::core::option::Option::None,
-                ),
-            ],
-        ),
-        ::quasar_lang::cpi::Argument::checked(
-            &[
-                ::quasar_lang::cpi::enforced(
-                    <<Pda<
-                        UncheckedAccount,
-                        VaultPda,
-                    > as ::quasar_lang::pda::Seeded>::Account as ::quasar_lang::field::Field>::CHECK,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    <<Pda<
-                        UncheckedAccount,
-                        VaultPda,
-                    > as ::quasar_lang::pda::Seeded>::Account as ::quasar_lang::field::Field>::SIGNS,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    ::core::option::Option::Some(::quasar_lang::cpi::MUTABLE_CHECK),
-                    ::core::option::Option::None,
-                ),
-            ],
-        ),
-        ::quasar_lang::cpi::Argument::checked(
-            &[
-                ::quasar_lang::cpi::enforced(
-                    <Program<SystemProgram> as ::quasar_lang::field::Field>::CHECK,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    <Program<SystemProgram> as ::quasar_lang::field::Field>::SIGNS,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    ::core::option::Option::None,
-                    ::core::option::Option::None,
-                ),
-            ],
-        ),
+        ::quasar_lang::cpi::Argument::field::<Signer>(true),
+        ::quasar_lang::cpi::Argument::field::<
+            <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::pda::Seeded>::Account,
+        >(true),
+        ::quasar_lang::cpi::Argument::field::<Program<SystemProgram>>(false),
     ];
     /// This instruction's accounts, for a program that calls it:
     /// writable and signing as the instruction declares them.
@@ -238,23 +185,8 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Deposit {
         let user = <Signer as ::quasar_lang::field::Field>::load_vouched(
             cursor,
             true,
-            const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
-                ::quasar_lang::cpi::waived_field::<
-                    Signer,
-                >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "user")
-            },
-            &::quasar_lang::error::At {
-                name: "user",
-                lines: &[
-                    "    --> examples/lamport-vault/src/lib.rs:23:15",
-                    "     |",
-                    "  23 |     pub user: Signer,",
-                    "     |               ^^^^^^ account #0 of the instruction, which the program writes to",
-                    "     |",
-                ],
-            },
+            const { ::quasar_lang::cpi::waived_field::<Signer, __Vouches>("user") },
+            &::quasar_lang::error::At::UNNAMED,
         )?;
         let vault = <<Pda<
             UncheckedAccount,
@@ -263,25 +195,15 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Deposit {
             cursor,
             true,
             const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
                 ::quasar_lang::cpi::waived_field::<
                     <Pda<
                         UncheckedAccount,
                         VaultPda,
                     > as ::quasar_lang::pda::Seeded>::Account,
-                >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "vault")
+                    __Vouches,
+                >("vault")
             },
-            &::quasar_lang::error::At {
-                name: "vault",
-                lines: &[
-                    "    --> examples/lamport-vault/src/lib.rs:25:16",
-                    "     |",
-                    "  25 |     pub vault: Pda<UncheckedAccount, VaultPda>,",
-                    "     |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ account #1 of the instruction, which the program writes to",
-                    "     |",
-                ],
-            },
+            &::quasar_lang::error::At::UNNAMED,
         )?;
         let system_program = <Program<
             SystemProgram,
@@ -289,22 +211,12 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Deposit {
             cursor,
             false,
             const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
                 ::quasar_lang::cpi::waived_field::<
                     Program<SystemProgram>,
-                >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "system_program")
+                    __Vouches,
+                >("system_program")
             },
-            &::quasar_lang::error::At {
-                name: "system_program",
-                lines: &[
-                    "    --> examples/lamport-vault/src/lib.rs:26:25",
-                    "     |",
-                    "  26 |     pub system_program: Program<SystemProgram>,",
-                    "     |                         ^^^^^^^^^^^^^^^^^^^^^^ account #2 of the instruction",
-                    "     |",
-                ],
-            },
+            &::quasar_lang::error::At::UNNAMED,
         )?;
         let vault = {
             let bump = {
@@ -315,21 +227,7 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Deposit {
                 > as ::quasar_lang::pda::Seeded>::Seeds>::own_seeds(&vault, &named)
                     .bump_of(&vault, &crate::ID)
             };
-            let bump = ::quasar_lang::error::explain(
-                bump,
-                "error[InvalidSeeds]: account `vault` is not at the address its seeds derive",
-                &::quasar_lang::error::At {
-                    name: "vault",
-                    lines: &[
-                        "    --> examples/lamport-vault/src/lib.rs:24:20",
-                        "     |",
-                        "  24 |     #[account(mut, seeds)]",
-                        "     |                    ^^^^^ account #1 of the instruction, `vault`, does not satisfy this",
-                        "     |",
-                    ],
-                },
-                "derive the address with `find_program_address` from the seeds its type declares in `#[seeds(..)]`, the values given here, and this program's id; a stored bump must be the one the account was created with",
-            )?;
+            let bump = bump?;
             <Pda<
                 UncheckedAccount,
                 VaultPda,
@@ -412,59 +310,18 @@ impl ::quasar_lang::client::ClientAccounts for Deposit {
         ::quasar_lang::client::String,
     > {
         let mut elided = ::quasar_lang::client::Vec::new();
-        if const {
-            #[allow(unused_imports)]
-            use ::quasar_lang::cpi::Unkeyed as _;
-            ::quasar_lang::cpi::waived_field::<
-                Signer,
-            >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "user")
-        } {
-            let check = <Signer as ::quasar_lang::field::Field>::CHECK
-                .unwrap_or_default();
-            elided
-                .push(
-                    ::alloc::__export::must_use({
-                        ::alloc::fmt::format(format_args!("{0}: {1}", "user", check))
-                    }),
-                );
-        }
-        if const {
-            #[allow(unused_imports)]
-            use ::quasar_lang::cpi::Unkeyed as _;
-            ::quasar_lang::cpi::waived_field::<
-                <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::pda::Seeded>::Account,
-            >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "vault")
-        } {
-            let check = <<Pda<
-                UncheckedAccount,
-                VaultPda,
-            > as ::quasar_lang::pda::Seeded>::Account as ::quasar_lang::field::Field>::CHECK
-                .unwrap_or_default();
-            elided
-                .push(
-                    ::alloc::__export::must_use({
-                        ::alloc::fmt::format(format_args!("{0}: {1}", "vault", check))
-                    }),
-                );
-        }
-        if const {
-            #[allow(unused_imports)]
-            use ::quasar_lang::cpi::Unkeyed as _;
-            ::quasar_lang::cpi::waived_field::<
-                Program<SystemProgram>,
-            >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "system_program")
-        } {
-            let check = <Program<SystemProgram> as ::quasar_lang::field::Field>::CHECK
-                .unwrap_or_default();
-            elided
-                .push(
-                    ::alloc::__export::must_use({
-                        ::alloc::fmt::format(
-                            format_args!("{0}: {1}", "system_program", check),
-                        )
-                    }),
-                );
-        }
+        ::quasar_lang::client::record_elided_field::<
+            Signer,
+            __Vouches,
+        >(&mut elided, "user");
+        ::quasar_lang::client::record_elided_field::<
+            <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::pda::Seeded>::Account,
+            __Vouches,
+        >(&mut elided, "vault");
+        ::quasar_lang::client::record_elided_field::<
+            Program<SystemProgram>,
+            __Vouches,
+        >(&mut elided, "system_program");
         elided
     }
 }
@@ -476,10 +333,7 @@ pub struct Withdraw {
 }
 const _: () = {
     ::quasar_lang::field::required(
-        &[
-            <Signer as ::quasar_lang::field::Field>::INFO,
-            <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::field::Field>::INFO,
-        ],
+        <Withdraw as ::quasar_lang::context::Accounts<()>>::FIELDS,
     );
     ::quasar_lang::field::not_pda::<Signer>();
     ::quasar_lang::field::not_remaining::<Pda<UncheckedAccount, VaultPda>>();
@@ -488,44 +342,10 @@ impl Withdraw {
     /// What the instruction checks of each account `cpi_accounts`
     /// takes, so a handler that always calls it need not.
     pub const ENFORCES: ::quasar_lang::cpi::Enforces = &[
-        ::quasar_lang::cpi::Argument::checked(
-            &[
-                ::quasar_lang::cpi::enforced(
-                    <Signer as ::quasar_lang::field::Field>::CHECK,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    <Signer as ::quasar_lang::field::Field>::SIGNS,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    ::core::option::Option::Some(::quasar_lang::cpi::MUTABLE_CHECK),
-                    ::core::option::Option::None,
-                ),
-            ],
-        ),
-        ::quasar_lang::cpi::Argument::checked(
-            &[
-                ::quasar_lang::cpi::enforced(
-                    <<Pda<
-                        UncheckedAccount,
-                        VaultPda,
-                    > as ::quasar_lang::pda::Seeded>::Account as ::quasar_lang::field::Field>::CHECK,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    <<Pda<
-                        UncheckedAccount,
-                        VaultPda,
-                    > as ::quasar_lang::pda::Seeded>::Account as ::quasar_lang::field::Field>::SIGNS,
-                    ::core::option::Option::None,
-                ),
-                ::quasar_lang::cpi::enforced(
-                    ::core::option::Option::Some(::quasar_lang::cpi::MUTABLE_CHECK),
-                    ::core::option::Option::None,
-                ),
-            ],
-        ),
+        ::quasar_lang::cpi::Argument::field::<Signer>(true),
+        ::quasar_lang::cpi::Argument::field::<
+            <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::pda::Seeded>::Account,
+        >(true),
     ];
     /// This instruction's accounts, for a program that calls it:
     /// writable and signing as the instruction declares them.
@@ -588,23 +408,8 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Withdraw {
         let user = <Signer as ::quasar_lang::field::Field>::load_vouched(
             cursor,
             true,
-            const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
-                ::quasar_lang::cpi::waived_field::<
-                    Signer,
-                >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "user")
-            },
-            &::quasar_lang::error::At {
-                name: "user",
-                lines: &[
-                    "    --> examples/lamport-vault/src/lib.rs:32:15",
-                    "     |",
-                    "  32 |     pub user: Signer,",
-                    "     |               ^^^^^^ account #0 of the instruction, which the program writes to",
-                    "     |",
-                ],
-            },
+            const { ::quasar_lang::cpi::waived_field::<Signer, __Vouches>("user") },
+            &::quasar_lang::error::At::UNNAMED,
         )?;
         let vault = <<Pda<
             UncheckedAccount,
@@ -613,25 +418,15 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Withdraw {
             cursor,
             true,
             const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
                 ::quasar_lang::cpi::waived_field::<
                     <Pda<
                         UncheckedAccount,
                         VaultPda,
                     > as ::quasar_lang::pda::Seeded>::Account,
-                >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "vault")
+                    __Vouches,
+                >("vault")
             },
-            &::quasar_lang::error::At {
-                name: "vault",
-                lines: &[
-                    "    --> examples/lamport-vault/src/lib.rs:34:16",
-                    "     |",
-                    "  34 |     pub vault: Pda<UncheckedAccount, VaultPda>,",
-                    "     |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ account #1 of the instruction, which the program writes to",
-                    "     |",
-                ],
-            },
+            &::quasar_lang::error::At::UNNAMED,
         )?;
         let vault = {
             let bump = {
@@ -642,21 +437,7 @@ impl<__Data> ::quasar_lang::context::Accounts<__Data> for Withdraw {
                 > as ::quasar_lang::pda::Seeded>::Seeds>::own_seeds(&vault, &named)
                     .bump_of(&vault, &crate::ID)
             };
-            let bump = ::quasar_lang::error::explain(
-                bump,
-                "error[InvalidSeeds]: account `vault` is not at the address its seeds derive",
-                &::quasar_lang::error::At {
-                    name: "vault",
-                    lines: &[
-                        "    --> examples/lamport-vault/src/lib.rs:33:20",
-                        "     |",
-                        "  33 |     #[account(mut, seeds)]",
-                        "     |                    ^^^^^ account #1 of the instruction, `vault`, does not satisfy this",
-                        "     |",
-                    ],
-                },
-                "derive the address with `find_program_address` from the seeds its type declares in `#[seeds(..)]`, the values given here, and this program's id; a stored bump must be the one the account was created with",
-            )?;
+            let bump = bump?;
             <Pda<
                 UncheckedAccount,
                 VaultPda,
@@ -722,41 +503,14 @@ impl ::quasar_lang::client::ClientAccounts for Withdraw {
         ::quasar_lang::client::String,
     > {
         let mut elided = ::quasar_lang::client::Vec::new();
-        if const {
-            #[allow(unused_imports)]
-            use ::quasar_lang::cpi::Unkeyed as _;
-            ::quasar_lang::cpi::waived_field::<
-                Signer,
-            >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "user")
-        } {
-            let check = <Signer as ::quasar_lang::field::Field>::CHECK
-                .unwrap_or_default();
-            elided
-                .push(
-                    ::alloc::__export::must_use({
-                        ::alloc::fmt::format(format_args!("{0}: {1}", "user", check))
-                    }),
-                );
-        }
-        if const {
-            #[allow(unused_imports)]
-            use ::quasar_lang::cpi::Unkeyed as _;
-            ::quasar_lang::cpi::waived_field::<
-                <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::pda::Seeded>::Account,
-            >(<__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES, "vault")
-        } {
-            let check = <<Pda<
-                UncheckedAccount,
-                VaultPda,
-            > as ::quasar_lang::pda::Seeded>::Account as ::quasar_lang::field::Field>::CHECK
-                .unwrap_or_default();
-            elided
-                .push(
-                    ::alloc::__export::must_use({
-                        ::alloc::fmt::format(format_args!("{0}: {1}", "vault", check))
-                    }),
-                );
-        }
+        ::quasar_lang::client::record_elided_field::<
+            Signer,
+            __Vouches,
+        >(&mut elided, "user");
+        ::quasar_lang::client::record_elided_field::<
+            <Pda<UncheckedAccount, VaultPda> as ::quasar_lang::pda::Seeded>::Account,
+            __Vouches,
+        >(&mut elided, "vault");
         elided
     }
 }
