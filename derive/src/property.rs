@@ -38,7 +38,7 @@ pub fn expand(handler: Path, property: ItemFn) -> Result<TokenStream> {
                 kani::assume(<#data as InstructionData>::decode(&bytes).is_ok());
                 let decode = || <#data as InstructionData>::decode(&bytes).unwrap_or_else(|_| unreachable!());
                 let before = world.before();
-                let result = #handler(world.ctx::<#handler::Vouched>(decode()));
+                let result = #handler(world.ctx::<#handler>(decode()));
                 kani::cover!(result.is_ok(), "the instruction succeeds on some input");
                 if result.is_ok() {
                     let after = world.after();

@@ -41,25 +41,41 @@ pub trait Accounts<D = ()>: Sized {
     fn run_deferred(deferred: Self::Deferred) -> Result;
 }
 
+/// One instruction's accounts, data, discriminator, and what its calls vouch for.
+/// Implemented by `#[instruction(n)]` on a type beside the handler.
+pub trait Instruction: Vouches {
+    type Accounts: Accounts<Self::Data>;
+    type Data: InstructionData;
+
+    /// The instruction's name, as the IDL records it.
+    const NAME: &'static str;
+
+    /// The discriminator prefix in instruction data.
+    const DISCRIMINATOR: &'static [u8];
+
+    /// Its accounts' fields, for `#[program]` to check.
+    const FIELDS: &'static [FieldInfo] = <Self::Accounts as Accounts<Self::Data>>::FIELDS;
+}
+
 /// What a handler receives: its accounts, checked, and its instruction data.
 pub struct Ctx<A, D = ()> {
     pub accounts: A,
     pub data: D,
 }
 
-/// Decodes `D`, loads `A`, runs `handler`, runs what `A` defers, and sets
-/// the handler's result as return data.
+/// Decodes `I::Data`, loads `I::Accounts`, runs `handler`, runs what
+/// `I::Accounts` defers, and sets the handler's result as return data.
 #[inline(always)]
-pub fn run<A: Accounts<D>, D: InstructionData, T: ZeroPod, V: Vouches>(
+pub fn run<I: Instruction, T: ZeroPod>(
     mut cursor: Cursor,
     bytes: &[u8],
-    handler: impl FnOnce(Ctx<A, D>) -> Result<T>,
+    handler: impl FnOnce(Ctx<I::Accounts, I::Data>) -> Result<T>,
 ) -> Result {
-    let data = D::decode(bytes)?;
-    let accounts = A::from_cursor::<V>(&mut cursor, &data)?;
+    let data = I::Data::decode(bytes)?;
+    let accounts = I::Accounts::from_cursor::<I>(&mut cursor, &data)?;
     let deferred = accounts.deferred();
     let value = handler(Ctx { accounts, data })?;
-    A::run_deferred(deferred)?;
+    I::Accounts::run_deferred(deferred)?;
     set_return(&value);
     Ok(())
 }
