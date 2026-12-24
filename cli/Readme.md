@@ -151,9 +151,9 @@ quasar dump --function initialize -S
 
 Prints an instruction count summary at the end.
 
-### `quasar deploy [--program-keypair KEYPAIR] [--upgrade-authority KEYPAIR]`
+### `quasar deploy [--program-keypair KEYPAIR] [--upgrade-authority KEYPAIR] [--no-idl]`
 
-Deploy the program to a Solana cluster using the Solana CLI. Uses the cluster and wallet from your Solana CLI config (`solana config get`).
+Deploy the program to a Solana cluster using the Solana CLI. Uses the cluster and wallet from your Solana CLI config (`solana config get`). After a successful deploy, Quasar automatically uploads or upgrades the program's canonical IDL via the Solana Program Metadata Program (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`) unless `--no-idl` is passed.
 
 The program binary is auto-detected from `target/deploy/`. The program keypair defaults to `target/deploy/<name>-keypair.json` (generated during `quasar build`).
 
@@ -161,10 +161,15 @@ The program binary is auto-detected from `target/deploy/`. The program keypair d
 |------|--------|
 | `--program-keypair KEYPAIR` | Path to the program keypair (overrides auto-detection) |
 | `--upgrade-authority KEYPAIR` | Upgrade authority keypair (defaults to Solana CLI default) |
+| `-k, --keypair KEYPAIR` | Payer keypair (defaults to Solana CLI default) |
+| `-u, --url URL` | Cluster URL or moniker (`m`, `d`, `t`, `l`) |
+| `--skip-build` | Skip the build step |
+| `--no-idl` | Skip uploading the IDL to the Program Metadata Program |
+| `--priority-fee MICRO_LAMPORTS` | Priority fee in micro-lamports per CU for IDL upload |
 
 ```bash
-quasar build && quasar deploy          # Build and deploy
-quasar deploy                          # Deploy existing binary
+quasar deploy                          # Build, deploy, and upload IDL via PMP
+quasar deploy --no-idl                 # Deploy without uploading IDL
 quasar deploy --program-keypair ./my-key.json
 ```
 
@@ -172,9 +177,27 @@ quasar deploy --program-keypair ./my-key.json
 
 Remove build artifacts while preserving program keypairs from `target/deploy/`, `target/profile/`, `target/idl/`, and the configured `clients.path` directory from `Quasar.toml`.
 
-### `quasar idl <path>`
+### `quasar idl <build|init|upgrade|fetch|close|set-authority>`
 
-Generate the IDL for a program crate. Produces JSON, TypeScript client, and Rust client module. No `idl-build` feature is needed: `#[program]` emits a host-only IDL test.
+Generate local program IDLs and manage on-chain IDLs via the Solana Program Metadata Program (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`). Passing a crate path directly (`quasar idl <path>`) remains supported as a shorthand for `quasar idl build <path>` (for a directory named after a subcommand such as `build` or `init`, pass `./build` or `quasar idl -- build`).
+
+| Subcommand | Effect |
+|------------|--------|
+| `build [path]` | Generate IDL JSON and Rust client (`quasar idl <path>` shorthand also works) |
+| `init [program-id] [-f file]` | Initialize a canonical (or `--non-canonical`) on-chain PMP IDL account |
+| `upgrade [program-id] [-f file]` | Upgrade an existing on-chain PMP IDL account (supports multi-tx chunking and rent trim) |
+| `fetch [program-id] [-o file]` | Fetch and decode an on-chain PMP IDL (supports zlib, gzip, and uncompressed direct payloads) |
+| `close [program-id \| --buffer pubkey]` | Close an on-chain PMP IDL account or stranded buffer account and reclaim rent lamports |
+| `set-authority [program-id]` | Transfer (`--new-authority <pubkey>`) or clear (`--clear`, with `--force` if program has no upgrade authority) canonical metadata authority |
+
+```bash
+quasar idl .                                          # Build local IDL and Rust client
+quasar idl init -f target/idl/my_program.json -u d    # Initialize canonical on-chain IDL on devnet
+quasar idl upgrade -f target/idl/my_program.json -u d # Upgrade on-chain IDL
+quasar idl fetch <PROGRAM_ID> -u d -o fetched.json    # Fetch on-chain IDL to a file
+quasar idl close <PROGRAM_ID> -u d                    # Close on-chain IDL account and reclaim rent
+quasar idl close --buffer <BUFFER_ADDRESS> -u d       # Reclaim rent from an interrupted upload buffer
+```
 
 ### `quasar completions <shell>`
 

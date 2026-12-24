@@ -139,5 +139,22 @@ pub struct Noop { pub payer: Signer }
         "IDL JSON should be written under the crate-local target directory"
     );
 
+    // Explicit `quasar idl build .` subcommand should produce the same output.
+    fs::remove_file(program_dir.join("target/idl/dot_path_program.json"))?;
+    let build_output = Command::new(env!("CARGO_BIN_EXE_quasar"))
+        .args(["idl", "build", "."])
+        .current_dir(&program_dir)
+        .output()?;
+    assert!(
+        build_output.status.success(),
+        "quasar idl build . should work from the crate directory\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_output.stdout),
+        String::from_utf8_lossy(&build_output.stderr)
+    );
+    assert!(
+        program_dir.join("target/idl/dot_path_program.json").exists(),
+        "IDL JSON should be written by `quasar idl build .`"
+    );
+
     Ok(())
 }
