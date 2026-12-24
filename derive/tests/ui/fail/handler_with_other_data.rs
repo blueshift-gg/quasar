@@ -24,9 +24,14 @@ pub struct Withdraw {
     pub vault: Account<Vault>,
 }
 
-#[instruction(0)]
-pub fn withdraw(_ctx: Ctx<Withdraw, Other>) -> Result {
-    Ok(())
+#[program]
+mod vault {
+    use super::*;
+
+    #[instruction(0)]
+    pub fn withdraw(_ctx: Ctx<Withdraw, Other>) -> Result {
+        Ok(())
+    }
 }
 
 fn main() {}

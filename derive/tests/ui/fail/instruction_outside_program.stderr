@@ -1,0 +1,5 @@
+error: `#[instruction(..)]` handlers must be inside a `#[program]` module
+  --> tests/ui/fail/instruction_outside_program.rs:11:8
+   |
+11 | pub fn greet(_ctx: Ctx<Greet>) -> Result {
+   |        ^^^^^

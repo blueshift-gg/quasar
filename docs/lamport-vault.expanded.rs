@@ -14,12 +14,6 @@ pub const ID: ::quasar_lang::Address = ::quasar_lang::Address::from_str_const(
 /// Carries each account kind's `UniqueDiscriminator` impl.
 #[doc(hidden)]
 pub struct __Kinds;
-/// This program, for `Program<..>`; `#[program]` names it.
-#[doc(hidden)]
-pub struct __Program;
-impl ::quasar_lang::wrapper::ProgramId for __Program {
-    const ID: ::quasar_lang::Address = ID;
-}
 #[seeds(b"vault", user:Address)]
 pub struct VaultPda;
 impl VaultPda {
@@ -783,12 +777,12 @@ mod lamport_vault {
         /// Calls it from another program, with the accounts in the order
         /// its accounts struct declares them.
         pub fn cpi<'a, const N: usize>(
-            program: &'a ::quasar_lang::wrapper::Program<crate::__Program>,
+            program: &'a ::quasar_lang::wrapper::Program<crate::program::LamportVault>,
             accounts: [::quasar_lang::cpi::CpiAccount<'a>; N],
             data: Amount,
         ) -> ::quasar_lang::cpi::Cpi<
             'a,
-            crate::__Program,
+            crate::program::LamportVault,
             N,
             { 1usize + <Amount as ::quasar_lang::data::InstructionData>::SIZE },
         > {
@@ -827,12 +821,12 @@ mod lamport_vault {
         /// Calls it from another program, with the accounts in the order
         /// its accounts struct declares them.
         pub fn cpi<'a, const N: usize>(
-            program: &'a ::quasar_lang::wrapper::Program<crate::__Program>,
+            program: &'a ::quasar_lang::wrapper::Program<crate::program::LamportVault>,
             accounts: [::quasar_lang::cpi::CpiAccount<'a>; N],
             data: Amount,
         ) -> ::quasar_lang::cpi::Cpi<
             'a,
-            crate::__Program,
+            crate::program::LamportVault,
             N,
             { 1usize + <Amount as ::quasar_lang::data::InstructionData>::SIZE },
         > {
@@ -850,11 +844,15 @@ mod lamport_vault {
         }
     }
 }
-pub use lamport_vault::*;
+pub use lamport_vault::deposit;
+pub use lamport_vault::withdraw;
 /// This program, for `Program<program::Name>` in a program calling it.
 pub mod program {
     /// Marker type for this program's address.
-    pub type LamportVault = crate::__Program;
+    pub struct LamportVault;
+    impl ::quasar_lang::wrapper::ProgramId for LamportVault {
+        const ID: ::quasar_lang::Address = crate::ID;
+    }
 }
 const _: () = ::quasar_lang::account::one_width(
     &[

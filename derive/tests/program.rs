@@ -12,52 +12,6 @@ pub struct Greet {
     pub user: Signer,
 }
 
-#[allow(non_snake_case)]
-#[program]
-mod _my__prog_ {
-    use super::*;
-
-    #[cfg(false)]
-    #[instruction(0)]
-    pub fn disabled_first(_ctx: Ctx<Greet>) -> Result {
-        Ok(())
-    }
-
-    #[quasar_lang::instruction(1)]
-    pub fn greet(_ctx: Ctx<Greet>) -> Result {
-        Ok(())
-    }
-
-    #[instruction(2)]
-    pub fn r#move(_ctx: Ctx<Greet>) -> Result {
-        Ok(())
-    }
-
-    #[instruction(3)]
-    #[cfg(false)]
-    pub fn disabled_after_attr(_ctx: Ctx<Greet>) -> Result {
-        Ok(())
-    }
-}
-
-#[test]
-fn qualified_attr_raw_ident_cfg_and_underscores() {
-    // Program marker type strips leading/repeated/trailing underscores.
-    let _: core::marker::PhantomData<program::MyProg> = core::marker::PhantomData;
-
-    let generated = idl();
-    assert_eq!(generated.name, "_my__prog_");
-
-    let names: Vec<&str> = generated.instructions.iter().map(|ix| ix.name).collect();
-    assert_eq!(names, vec!["greet", "move"]);
-
-    let discs: Vec<&[u8]> = generated.instructions.iter().map(|ix| ix.discriminator).collect();
-    assert_eq!(discs, vec![&[1u8][..], &[2u8][..]]);
-
-    // Ensure elisions() also works with cfg-gated and raw-ident handlers.
-    let _ = elisions();
-}
-
 /// Accounts struct named `Vouched` must not be shadowed by generated items.
 #[derive(Accounts)]
 pub struct Vouched {
@@ -65,20 +19,68 @@ pub struct Vouched {
     pub user: Signer,
 }
 
-mod relative_and_vouched {
+/// A crate-root `helper` does not collide with `_my__prog_::helper` because
+/// `#[program]` explicitly re-exports only instruction handlers.
+fn helper() -> u8 {
+    7
+}
+
+#[allow(non_snake_case)]
+#[program]
+mod _my__prog_ {
     use quasar_lang::prelude::*;
 
-    // No `use super::*;` here: `super::Vouched` resolves directly in the
-    // handler's module without being pushed one module deeper.
     #[allow(dead_code)]
+    pub fn helper() -> u8 {
+        42
+    }
+
+    #[cfg(false)]
     #[instruction(0)]
+    pub fn disabled_first(_ctx: Ctx<super::Greet>) -> Result {
+        Ok(())
+    }
+
+    #[quasar_lang::instruction(1)]
+    pub fn greet(_ctx: Ctx<super::Greet>) -> Result {
+        Ok(())
+    }
+
+    #[instruction(2)]
+    pub fn r#move(_ctx: Ctx<super::Greet>) -> Result {
+        Ok(())
+    }
+
+    #[instruction(3)]
+    #[cfg(false)]
+    pub fn disabled_after_attr(_ctx: Ctx<super::Greet>) -> Result {
+        Ok(())
+    }
+
+    #[instruction(4)]
     pub fn check(_ctx: Ctx<super::Vouched>) -> Result {
         Ok(())
     }
 }
 
 #[test]
-fn relative_ctx_and_vouched_struct_compile() {
-    let ix = relative_and_vouched::check::instruction(Address::default(), ());
-    assert_eq!(ix.data, vec![0]);
+fn qualified_attr_raw_ident_cfg_underscores_and_explicit_exports() {
+    // Program marker is a real nominal type implementing ProgramId.
+    assert_eq!(<program::MyProg as quasar_lang::wrapper::ProgramId>::ID, ID);
+    assert_eq!(helper(), 7);
+    assert_eq!(_my__prog_::helper(), 42);
+
+    let generated = idl();
+    assert_eq!(generated.name, "_my__prog_");
+
+    let names: Vec<&str> = generated.instructions.iter().map(|ix| ix.name).collect();
+    assert_eq!(names, vec!["greet", "move", "check"]);
+
+    let discs: Vec<&[u8]> = generated.instructions.iter().map(|ix| ix.discriminator).collect();
+    assert_eq!(discs, vec![&[1u8][..], &[2u8][..], &[4u8][..]]);
+
+    // Ensure client builders and elisions() work with relative types & `Vouched`.
+    let ix = check::instruction(Address::default(), ());
+    assert_eq!(ix.data, vec![4]);
+    let _ = elisions();
 }
