@@ -1,7 +1,5 @@
-error: unexpected end of input, expected integer literal
-  --> tests/ui/fail/missing_discriminator.rs:10:1
+error: expected attribute arguments in parentheses: #[instruction(...)]
+  --> tests/ui/fail/missing_discriminator.rs:14:7
    |
-10 | #[instruction]
-   | ^^^^^^^^^^^^^^
-   |
-   = note: this error originates in the attribute macro `instruction` (in Nightly builds, run with -Z macro-backtrace for more info)
+14 |     #[instruction]
+   |       ^^^^^^^^^^^

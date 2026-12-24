@@ -129,14 +129,6 @@ macro_rules! declare_id {
         /// Carries each account kind's `UniqueDiscriminator` impl.
         #[doc(hidden)]
         pub struct __Kinds;
-
-        /// This program, for `Program<..>`; `#[program]` names it.
-        #[doc(hidden)]
-        pub struct __Program;
-
-        impl $crate::wrapper::ProgramId for __Program {
-            const ID: $crate::Address = ID;
-        }
     };
 }
 
