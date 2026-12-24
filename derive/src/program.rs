@@ -1,10 +1,10 @@
 //! `#[instruction(n)]` on a handler, and `#[program]` on the module of them.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::{
-    Error, FnArg, GenericArgument, Ident, Item, ItemFn, ItemMod, PathArguments, Result, Type,
-    Visibility,
+    Attribute, Error, FnArg, GenericArgument, Ident, Item, ItemFn, ItemMod, PathArguments, Result,
+    Type, Visibility, ext::IdentExt,
 };
 
 /// `#[instruction(0)]` on `fn make(ctx: Ctx<Make, MakeData>) -> Result<..>`:
@@ -14,10 +14,13 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
     let discriminator = syn::parse::Parser::parse2(crate::account::parse_discriminator, args)?;
     let (accounts, data) = context_types(&handler)?;
     let name = &handler.sig.ident;
+    let raw_name = name.unraw().to_string();
     let vis = &handler.vis;
+    let cfgs: Vec<_> = handler_cfgs(&handler).collect();
     let width = discriminator.len();
     let size = quote!({ #width + <#data as ::quasar_lang::data::InstructionData>::SIZE });
-    let doc = format!("The `{name}` instruction: its discriminator, and how to build or call it.");
+    let doc =
+        format!(" The `{raw_name}` instruction: its discriminator, and how to build or call it.");
     let program = quote!(crate::__Program);
     let vouches = crate::vouch::expand(&handler);
 
@@ -29,9 +32,11 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
         #handler
 
         #[doc = #doc]
+        #(#cfgs)*
         #vis mod #name {
             use super::*;
 
+            /// This instruction's discriminator.
             pub const DISCRIMINATOR: [u8; #width] = [#(#discriminator),*];
 
             #vouches
@@ -65,9 +70,10 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
                     }
                 }
 
+                /// This instruction's IDL entry.
                 pub fn idl() -> ::quasar_lang::client::IdlInstruction {
                     ::quasar_lang::client::IdlInstruction {
-                        name: stringify!(#name),
+                        name: #raw_name,
                         discriminator: &DISCRIMINATOR,
                         accounts: <#accounts as ::quasar_lang::client::ClientAccounts>::idl_accounts(),
                         args: ::quasar_lang::client::Vec::from(
@@ -81,6 +87,7 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
                     <#accounts>::elided::<Vouched>()
                 }
 
+                /// Account and event kinds referenced by this instruction.
                 pub fn idl_kinds() -> ::quasar_lang::client::Vec<::quasar_lang::client::IdlKind> {
                     <#accounts as ::quasar_lang::client::ClientAccounts>::idl_kinds()
                 }
@@ -129,17 +136,40 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
             "`#[program]` needs a module with a body: `mod name { .. }`",
         ));
     };
-    let mut handlers = Vec::new();
+    let name = &module.ident;
+    let prog_name = name.unraw().to_string();
+    if prog_name == "program" {
+        return Err(Error::new_spanned(
+            name,
+            "`#[program]` emits `pub mod program`, so the module itself cannot be named `program`",
+        ));
+    }
+    let camel = camel_case(&prog_name);
+    let program = syn::parse_str::<Ident>(&camel).map_err(|_| {
+        Error::new_spanned(
+            name,
+            "a program module name must produce a valid type identifier in CamelCase",
+        )
+    })?;
+    reject_nested_instructions(items)?;
+
+    let mut handlers: Vec<(&Ident, Vec<&Attribute>)> = Vec::new();
     // Each discriminator, and the handler it belongs to.
     let mut seen: Vec<(Vec<u8>, &Ident)> = Vec::new();
     for item in items {
         let Item::Fn(handler) = item else { continue };
-        let Some(attr) = handler.attrs.iter().find(|attr| attr.path().is_ident("instruction"))
-        else {
+        let mut attrs = handler.attrs.iter().filter(|attr| is_instruction_attr(attr));
+        let Some(attr) = attrs.next() else {
             continue;
         };
+        if let Some(extra) = attrs.next() {
+            return Err(Error::new_spanned(
+                extra,
+                "a handler has at most one `#[instruction(..)]` attribute",
+            ));
+        }
         let discriminator = attr.parse_args_with(crate::account::parse_discriminator)?;
-        let name = &handler.sig.ident;
+        let handler_name = &handler.sig.ident;
         if let Some((first, _)) = seen.first()
             && first.len() != discriminator.len()
         {
@@ -154,27 +184,26 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
                 format!("discriminator {discriminator:?} is already `{other}`'s"),
             ));
         }
-        seen.push((discriminator, name));
+        seen.push((discriminator, handler_name));
         if !matches!(handler.vis, Visibility::Public(_)) {
             return Err(Error::new_spanned(
-                &handler.sig.ident,
+                handler_name,
                 "a handler is `pub`, so clients and other programs can build its instruction",
             ));
         }
-        handlers.push(&handler.sig.ident);
+        handlers.push((handler_name, handler_cfgs(handler).collect()));
     }
-    let Some(first) = handlers.first() else {
+    let Some((first_disc, _)) = seen.first() else {
         return Err(Error::new_spanned(
-            &module.ident,
+            name,
             "a program has at least one `#[instruction(n)]` handler",
         ));
     };
-    let name = &module.ident;
-    let program = format_ident!("{}", camel_case(&name.to_string()));
-    let names: Vec<String> = handlers.iter().map(ToString::to_string).collect();
+    let disc_width = first_disc.len();
+    let names: Vec<String> = handlers.iter().map(|(h, _)| h.unraw().to_string()).collect();
+    let cfgs: Vec<&[&Attribute]> = handlers.iter().map(|(_, cfgs)| cfgs.as_slice()).collect();
     let handlers: Vec<TokenStream> =
-        handlers.iter().map(|handler| quote!(#name::#handler)).collect();
-    let first = quote!(#name::#first);
+        handlers.iter().map(|(handler, _)| quote!(#name::#handler)).collect();
     let cursor = Ident::new("cursor", Span::mixed_site());
     let data = Ident::new("data", Span::mixed_site());
 
@@ -185,24 +214,40 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
 
         /// This program, for `Program<program::Name>` in a program calling it.
         pub mod program {
+            /// Marker type for this program's address.
             pub type #program = crate::__Program;
         }
 
-        const _: () = ::quasar_lang::account::one_width(&[#(#handlers::FIELDS),*]);
+        const _: () = ::quasar_lang::account::one_width(&[
+            #(
+                #(#cfgs)*
+                #handlers::FIELDS,
+            )*
+        ]);
 
         ::quasar_lang::host_only! {
             /// This program's interface, from the constants it dispatches on.
             pub fn idl() -> ::quasar_lang::client::Idl {
                 let mut kinds = ::quasar_lang::client::Vec::new();
-                for kind in [#(#handlers::idl_kinds()),*].into_iter().flatten() {
+                for kind in [
+                    #(
+                        #(#cfgs)*
+                        #handlers::idl_kinds(),
+                    )*
+                ].into_iter().flatten() {
                     if !kinds.contains(&kind) {
                         kinds.push(kind);
                     }
                 }
                 ::quasar_lang::client::Idl {
                     address: crate::ID,
-                    name: stringify!(#name),
-                    instructions: ::quasar_lang::client::Vec::from([#(#handlers::idl()),*]),
+                    name: #prog_name,
+                    instructions: ::quasar_lang::client::Vec::from([
+                        #(
+                            #(#cfgs)*
+                            #handlers::idl(),
+                        )*
+                    ]),
                     kinds,
                 }
             }
@@ -216,6 +261,7 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
             pub fn elisions() -> ::quasar_lang::client::String {
                 let mut lines = ::quasar_lang::client::String::new();
                 #(
+                    #(#cfgs)*
                     for elided in #handlers::elided() {
                         lines.push_str(#names);
                         lines.push('.');
@@ -234,12 +280,15 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
         const _: () = {
             #[cfg(not(feature = "no-entrypoint"))]
             fn dispatch(
-                discriminator: [u8; #first::DISCRIMINATOR.len()],
+                discriminator: [u8; #disc_width],
                 #data: &[u8],
                 #cursor: ::quasar_lang::input::Cursor,
             ) -> ::quasar_lang::Result {
                 match discriminator {
-                    #(#handlers::DISCRIMINATOR => ::quasar_lang::context::run::<_, _, _, #handlers::Vouched>(#cursor, #data, #handlers),)*
+                    #(
+                        #(#cfgs)*
+                        #handlers::DISCRIMINATOR => ::quasar_lang::context::run::<_, _, _, #handlers::Vouched>(#cursor, #data, #handlers),
+                    )*
                     _ => ::core::result::Result::Err(::quasar_lang::ProgramError::InvalidInstructionData),
                 }
             }
@@ -258,13 +307,59 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
     })
 }
 
-/// `callee` to `Callee`, `quasar_vault` to `QuasarVault`.
+/// Matches `#[instruction(..)]` and qualified forms like `#[quasar_lang::instruction(..)]`.
+fn is_instruction_attr(attr: &Attribute) -> bool {
+    attr.path().segments.last().is_some_and(|segment| segment.ident == "instruction")
+}
+
+/// `#[cfg(..)]` attributes on a handler, forwarded to its generated items and references.
+fn handler_cfgs(handler: &ItemFn) -> impl Iterator<Item = &Attribute> {
+    handler.attrs.iter().filter(|attr| attr.path().is_ident("cfg"))
+}
+
+/// Rejects `#[instruction(..)]` handlers nested inside submodules of `#[program]`,
+/// which would otherwise compile their companion but never be dispatched.
+fn reject_nested_instructions(items: &[Item]) -> Result<()> {
+    for item in items {
+        let Item::Mod(submod) = item else { continue };
+        let Some((_, subitems)) = &submod.content else { continue };
+        for subitem in subitems {
+            if let Item::Fn(handler) = subitem
+                && let Some(attr) = handler.attrs.iter().find(|attr| is_instruction_attr(attr))
+            {
+                return Err(Error::new_spanned(
+                    attr,
+                    "`#[instruction(..)]` handlers must be directly inside the `#[program]` module",
+                ));
+            }
+        }
+        reject_nested_instructions(subitems)?;
+    }
+    Ok(())
+}
+
+/// `callee` to `Callee`, `quasar_vault` to `QuasarVault`, `_my__vault_` to `MyVault`.
 fn camel_case(name: &str) -> String {
     name.split('_')
-        .map(|word| {
+        .filter(|word| !word.is_empty())
+        .filter_map(|word| {
             let mut chars = word.chars();
             chars.next().map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
         })
-        .collect::<Option<String>>()
-        .unwrap_or_default()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::camel_case;
+
+    #[test]
+    fn camel_case_handles_underscores() {
+        assert_eq!(camel_case("callee"), "Callee");
+        assert_eq!(camel_case("quasar_vault"), "QuasarVault");
+        assert_eq!(camel_case("_leading"), "Leading");
+        assert_eq!(camel_case("trailing_"), "Trailing");
+        assert_eq!(camel_case("my__vault"), "MyVault");
+        assert_eq!(camel_case("___"), "");
+    }
 }

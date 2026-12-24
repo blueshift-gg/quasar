@@ -1,0 +1,5 @@
+error: a program module name must produce a valid type identifier in CamelCase
+  --> tests/ui/fail/program_invalid_type_name.rs:11:5
+   |
+11 | mod _1 {
+   |     ^^

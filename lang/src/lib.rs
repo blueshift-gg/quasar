@@ -123,6 +123,7 @@ macro_rules! kani_only {
 #[macro_export]
 macro_rules! declare_id {
     ($address:literal) => {
+        /// This program's address.
         pub const ID: $crate::Address = $crate::Address::from_str_const($address);
 
         /// Carries each account kind's `UniqueDiscriminator` impl.
