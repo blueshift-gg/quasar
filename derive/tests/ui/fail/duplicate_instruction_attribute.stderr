@@ -1,0 +1,5 @@
+error: a handler has at most one `#[instruction(..)]` attribute
+  --> tests/ui/fail/duplicate_instruction_attribute.rs:15:5
+   |
+15 |     #[quasar_lang::instruction(1)]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

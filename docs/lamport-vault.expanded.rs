@@ -7,6 +7,7 @@ extern crate core;
 #[prelude_import]
 use core::prelude::rust_2024::*;
 use quasar_lang::prelude::*;
+/// This program's address.
 pub const ID: ::quasar_lang::Address = ::quasar_lang::Address::from_str_const(
     "33333333333333333333333333333333333333333333",
 );
@@ -774,9 +775,10 @@ mod lamport_vault {
         let Deposit { user, vault, system_program } = &mut ctx.accounts;
         system_program.transfer(user, vault, ctx.data.amount).invoke()
     }
-    ///The `deposit` instruction: its discriminator, and how to build or call it.
+    /// The `deposit` instruction: its discriminator, and how to build or call it.
     pub mod deposit {
         use super::*;
+        /// This instruction's discriminator.
         pub const DISCRIMINATOR: [u8; 1usize] = [0u8];
         /// What the handler's calls check, so the accounts' loads need not.
         pub struct Vouched;
@@ -822,6 +824,7 @@ mod lamport_vault {
                 data: ::quasar_lang::client::Vec::from(bytes),
             }
         }
+        /// This instruction's IDL entry.
         pub fn idl() -> ::quasar_lang::client::IdlInstruction {
             ::quasar_lang::client::IdlInstruction {
                 name: "deposit",
@@ -836,6 +839,7 @@ mod lamport_vault {
         pub fn elided() -> ::quasar_lang::client::Vec<::quasar_lang::client::String> {
             <Deposit>::elided::<Vouched>()
         }
+        /// Account and event kinds referenced by this instruction.
         pub fn idl_kinds() -> ::quasar_lang::client::Vec<
             ::quasar_lang::client::IdlKind,
         > {
@@ -848,9 +852,10 @@ mod lamport_vault {
         vault.sub_lamports(ctx.data.amount)?;
         user.add_lamports(ctx.data.amount)
     }
-    ///The `withdraw` instruction: its discriminator, and how to build or call it.
+    /// The `withdraw` instruction: its discriminator, and how to build or call it.
     pub mod withdraw {
         use super::*;
+        /// This instruction's discriminator.
         pub const DISCRIMINATOR: [u8; 1usize] = [1u8];
         /// What the handler's calls check, so the accounts' loads need not.
         pub struct Vouched;
@@ -896,6 +901,7 @@ mod lamport_vault {
                 data: ::quasar_lang::client::Vec::from(bytes),
             }
         }
+        /// This instruction's IDL entry.
         pub fn idl() -> ::quasar_lang::client::IdlInstruction {
             ::quasar_lang::client::IdlInstruction {
                 name: "withdraw",
@@ -910,6 +916,7 @@ mod lamport_vault {
         pub fn elided() -> ::quasar_lang::client::Vec<::quasar_lang::client::String> {
             <Withdraw>::elided::<Vouched>()
         }
+        /// Account and event kinds referenced by this instruction.
         pub fn idl_kinds() -> ::quasar_lang::client::Vec<
             ::quasar_lang::client::IdlKind,
         > {
@@ -920,6 +927,7 @@ mod lamport_vault {
 pub use lamport_vault::*;
 /// This program, for `Program<program::Name>` in a program calling it.
 pub mod program {
+    /// Marker type for this program's address.
     pub type LamportVault = crate::__Program;
 }
 const _: () = ::quasar_lang::account::one_width(
@@ -970,7 +978,7 @@ pub fn elisions() -> ::quasar_lang::client::String {
 #[allow(unexpected_cfgs)]
 const _: () = {
     fn dispatch(
-        discriminator: [u8; lamport_vault::deposit::DISCRIMINATOR.len()],
+        discriminator: [u8; 1usize],
         data: &[u8],
         cursor: ::quasar_lang::input::Cursor,
     ) -> ::quasar_lang::Result {

@@ -1,0 +1,5 @@
+error: `#[instruction(..)]` handlers must be directly inside the `#[program]` module
+  --> tests/ui/fail/nested_instruction_handler.rs:17:9
+   |
+17 |         #[instruction(0)]
+   |         ^^^^^^^^^^^^^^^^^

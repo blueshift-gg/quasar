@@ -101,16 +101,20 @@ fn add_instruction_to_entrypoint(
     pascal: &str,
 ) -> Result<String, CliError> {
     let file = syn::parse_file(lib_content).map_err(|e| CliError::message(e.to_string()))?;
-    let module = file
-        .items
-        .iter()
-        .find_map(|item| match item {
-            syn::Item::Mod(module) if module.attrs.iter().any(|a| a.path().is_ident("program")) => {
-                Some(module)
-            }
-            _ => None,
-        })
-        .ok_or_else(|| CliError::message("no inline #[program] module found in src/lib.rs"))?;
+    let module =
+        file.items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Mod(module)
+                    if module.attrs.iter().any(|a| {
+                        a.path().segments.last().is_some_and(|s| s.ident == "program")
+                    }) =>
+                {
+                    Some(module)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| CliError::message("no inline #[program] module found in src/lib.rs"))?;
     let (brace, items) = module
         .content
         .as_ref()
@@ -122,7 +126,7 @@ fn add_instruction_to_entrypoint(
                 return Err(CliError::message("instruction already exists"));
             }
             for attr in &handler.attrs {
-                if !attr.path().is_ident("instruction") {
+                if !attr.path().segments.last().is_some_and(|s| s.ident == "instruction") {
                     continue;
                 }
                 let expression: syn::Expr =
@@ -277,6 +281,26 @@ mod demo {
             .expect("program block should be updated");
 
         assert!(updated.contains("#[instruction([0])]"));
+        assert!(updated.contains("pub fn settle(ctx: Ctx<Settle>)"));
+    }
+
+    #[test]
+    fn instruction_insert_recognizes_qualified_attributes() {
+        let source = r#"#[quasar_lang::program]
+mod demo {
+    use super::*;
+
+    #[quasar_lang::instruction(0)]
+    pub fn initialize(ctx: Ctx<Initialize>) -> Result<()> {
+        ctx.accounts.initialize()
+    }
+}
+"#;
+
+        let updated = add_instruction_to_entrypoint(source, "settle", "Settle")
+            .expect("qualified #[program] block should be updated");
+
+        assert!(updated.contains("#[instruction([1])]"));
         assert!(updated.contains("pub fn settle(ctx: Ctx<Settle>)"));
     }
 

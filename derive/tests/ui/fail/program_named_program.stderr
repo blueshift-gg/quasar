@@ -1,0 +1,5 @@
+error: `#[program]` emits `pub mod program`, so the module itself cannot be named `program`
+  --> tests/ui/fail/program_named_program.rs:11:5
+   |
+11 | mod program {
+   |     ^^^^^^^
