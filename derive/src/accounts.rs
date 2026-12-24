@@ -169,15 +169,17 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
             "account #{index} of the instruction{}",
             if writable { ", which the program writes to" } else { "" }
         );
+        let by_init: Vec<TokenStream> = by_init.collect();
         let declared = located(&field, ty.span(), crate::account::type_name(ty).len(), &label);
-        let waived = quote! {
-            const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
-                ::quasar_lang::cpi::waived_field::<#load>(
-                    <__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES,
-                    #field,
-                ) #(#by_init)*
+        let waived = if by_init.is_empty() {
+            quote!(const { ::quasar_lang::cpi::waived_field::<#load, __Vouches>(#field) })
+        } else {
+            quote! {
+                const {
+                    #[allow(unused_imports)]
+                    use ::quasar_lang::cpi::Unkeyed as _;
+                    ::quasar_lang::cpi::waived_field::<#load, __Vouches>(#field) #(#by_init)*
+                }
             }
         };
         loads.push(quote! {
@@ -185,10 +187,13 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
                 #cursor, #writable, #waived, #declared,
             )?;
         });
-        remarks.push(quote! {
-            if #waived {
-                let check = <#load as ::quasar_lang::field::Field>::CHECK.unwrap_or_default();
-                elided.push(::quasar_lang::client::format!("{}: {check}", #field));
+        remarks.push(if by_init.is_empty() {
+            quote! {
+                ::quasar_lang::client::record_elided_field::<#load, __Vouches>(&mut elided, #field);
+            }
+        } else {
+            quote! {
+                ::quasar_lang::client::push_elided_field::<#load>(&mut elided, #field, #waived);
             }
         });
         enforces.push(enforced(&load, writable, &constraints, &names));
@@ -258,7 +263,7 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
 
     Ok(quote! {
         const _: () = {
-            ::quasar_lang::field::required(&[#(<#types as ::quasar_lang::field::Field>::INFO),*]);
+            ::quasar_lang::field::required(<#name as #accounts>::FIELDS);
             #(#type_checks)*
         };
 
@@ -538,28 +543,32 @@ fn checks(
     let kind = quote!(<#ty as ::quasar_lang::field::Field>::CHECK);
     // Runs `check` unless a call the handler always makes makes `named`
     // about the field `of`.
-    let mut unless_vouched = |check: TokenStream, named: TokenStream, of: String, shown: String| {
-        let vouched = quote! {
-            const {
-                #[allow(unused_imports)]
-                use ::quasar_lang::cpi::Unkeyed as _;
-                ::quasar_lang::cpi::vouched(
-                    <__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES,
-                    #field,
-                    #named,
-                    #of,
-                    #kind,
-                )
-            }
+    let mut unless_vouched =
+        |check: TokenStream, named: TokenStream, of: String, shown: String, needs_unkeyed: bool| {
+            let unkeyed = needs_unkeyed.then(|| {
+                quote! {
+                    #[allow(unused_imports)]
+                    use ::quasar_lang::cpi::Unkeyed as _;
+                }
+            });
+            let vouched = quote! {
+                const {
+                    #unkeyed
+                    ::quasar_lang::cpi::vouched(
+                        <__Vouches as ::quasar_lang::cpi::Vouches>::VOUCHES,
+                        #field,
+                        #named,
+                        #of,
+                        #kind,
+                    )
+                }
+            };
+            let shown = format!("{field}: {shown}");
+            remarks.push(quote! {
+                ::quasar_lang::client::push_elided(&mut elided, #shown, #vouched);
+            });
+            (check, vouched)
         };
-        let shown = format!("{field}: {shown}");
-        remarks.push(quote! {
-            if #vouched {
-                elided.push(::quasar_lang::client::String::from(#shown));
-            }
-        });
-        (check, vouched)
-    };
     let key = quote!(::quasar_lang::wrapper::Wrapper::address(&#name));
     // Where each check is written, for the `debug` build to show when it
     // fails: the constraint's name is underlined.
@@ -592,7 +601,7 @@ fn checks(
                         <<#ty as ::quasar_lang::pda::Seeded>::Seeds>::own_seeds(&#name, &named)
                             .bump_of(&#name, &crate::ID)
                     };
-                    let bump = ::quasar_lang::error::explain(bump, #not_at_seeds)?;
+                    let bump = ::quasar_lang::debug_explain!(bump, #not_at_seeds)?;
                     <#ty as ::quasar_lang::pda::Seeded>::found(#name, bump)
                 };
             },
@@ -600,7 +609,7 @@ fn checks(
                 let seeds = seeds_value(ty, seeds);
                 quote! {
                     let #name = {
-                        let bump = ::quasar_lang::error::explain(
+                        let bump = ::quasar_lang::debug_explain!(
                             #seeds.bump_of(&#name, &crate::ID),
                             #not_at_seeds,
                         )?;
@@ -612,7 +621,7 @@ fn checks(
                 let before = format!("error[Address]: account `{name}` is ");
                 let at = at(span, "address");
                 quote! {
-                    ::quasar_lang::error::explain_same(
+                    ::quasar_lang::debug_explain_same!(
                         ::quasar_lang::relation::address(#key, &(#address)),
                         #before,
                         #key,
@@ -634,7 +643,7 @@ fn checks(
                      `{target}`, or pass the `{name}` that belongs to this `{target}`"
                 );
                 let check = quote! {
-                    ::quasar_lang::error::explain_same(
+                    ::quasar_lang::debug_explain_same!(
                         ::quasar_lang::relation::constraint(
                             #name.#target() == ::quasar_lang::wrapper::Wrapper::address(&#target),
                             #error,
@@ -649,8 +658,13 @@ fn checks(
                 };
                 let named =
                     quote!(::core::option::Option::Some(::quasar_lang::has_one_check!(#target)));
-                let (check, vouched) =
-                    unless_vouched(check, named, target.to_string(), format!("has_one({target})"));
+                let (check, vouched) = unless_vouched(
+                    check,
+                    named,
+                    target.to_string(),
+                    format!("has_one({target})"),
+                    false,
+                );
                 quote!(if !#vouched { #check })
             }
             Check::Holds(condition, error) => {
@@ -661,7 +675,7 @@ fn checks(
                 let default = quote!(::quasar_lang::error::Error::Constraint);
                 let error = error.as_ref().map_or(default, |error| quote!(#error));
                 quote! {
-                    ::quasar_lang::error::explain(
+                    ::quasar_lang::debug_explain!(
                         ::quasar_lang::relation::constraint(#condition, #error),
                         #failed,
                         #at,
@@ -681,7 +695,7 @@ fn checks(
                     (key.to_string(), of.as_ref().map(Ident::to_string).unwrap_or_default());
                 let named = quote!(::quasar_lang::cpi::key(<#library::Check>::KEYS, #key));
                 let shown = format!("{}({key} = {of})", quote!(#library));
-                let (value, vouched) = unless_vouched(quote!(#value), named, of, shown);
+                let (value, vouched) = unless_vouched(quote!(#value), named, of, shown, true);
                 quote! {
                     if #vouched {
                         ::core::option::Option::None
@@ -701,7 +715,7 @@ fn checks(
                 #(#keys: #values,)*
                 ..::core::default::Default::default()
             };
-            ::quasar_lang::error::explain_with(
+            ::quasar_lang::debug_explain_with!(
                 check.check(&#name),
                 || {
                     #[allow(unused_imports)]
@@ -724,29 +738,16 @@ fn enforced(
     constraints: &Constraints,
     names: &[&Ident],
 ) -> TokenStream {
-    let field = quote!(::quasar_lang::field::Field);
-    let (none, enforced) =
-        (quote!(::core::option::Option::None), quote!(::quasar_lang::cpi::enforced));
-    let mutable = match writable {
-        true => quote!(::core::option::Option::Some(::quasar_lang::cpi::MUTABLE_CHECK)),
-        false => none.clone(),
-    };
-    let mut checks = vec![
-        quote!(#enforced(<#load as #field>::CHECK, #none)),
-        quote!(#enforced(<#load as #field>::SIGNS, #none)),
-        quote!(#enforced(#mutable, #none)),
-    ];
+    let enforced = quote!(::quasar_lang::cpi::enforced);
+    let mut extra = Vec::new();
     let index = |target: &Ident| names.iter().position(|name| *name == target);
     if constraints.init.is_none() {
         for check in &constraints.checks {
             if let Check::HasOne(target, _) = check
                 && let Some(of) = index(target)
             {
-                checks.push(quote! {
-                    #enforced(
-                        ::core::option::Option::Some(::quasar_lang::has_one_check!(#target)),
-                        ::core::option::Option::Some(#of),
-                    )
+                extra.push(quote! {
+                    ::quasar_lang::cpi::Enforced::of(::quasar_lang::has_one_check!(#target), #of)
                 });
             }
         }
@@ -754,7 +755,7 @@ fn enforced(
             for (key, _, of) in keys {
                 if let Some(of) = of.as_ref().and_then(index) {
                     let key = key.to_string();
-                    checks.push(quote! {
+                    extra.push(quote! {
                         #enforced(
                             {
                                 #[allow(unused_imports)]
@@ -770,6 +771,22 @@ fn enforced(
     }
     // What the handler does with it afterwards is its own to say: only a
     // `close` is known here.
+    if extra.is_empty() {
+        return match constraints.close {
+            Some(_) => quote!(::quasar_lang::cpi::Argument::closed_field::<#load>(#writable)),
+            None => quote!(::quasar_lang::cpi::Argument::field::<#load>(#writable)),
+        };
+    }
+    let field = quote!(::quasar_lang::field::Field);
+    let none = quote!(::core::option::Option::None);
+    let mut checks = vec![
+        quote!(#enforced(<#load as #field>::CHECK, #none)),
+        quote!(#enforced(<#load as #field>::SIGNS, #none)),
+    ];
+    if writable {
+        checks.push(quote!(::quasar_lang::cpi::Enforced::just(::quasar_lang::cpi::MUTABLE_CHECK)));
+    }
+    checks.extend(extra);
     match constraints.close {
         Some(_) => quote!(::quasar_lang::cpi::Argument::closed(&[#(#checks),*])),
         None => quote!(::quasar_lang::cpi::Argument::checked(&[#(#checks),*])),
@@ -796,7 +813,7 @@ fn located(name: &str, span: Span, len: usize, label: &str) -> TokenStream {
         ],
         _ => Vec::new(),
     };
-    quote!(&::quasar_lang::error::At { name: #name, lines: &[#(#lines),*] })
+    quote!(::quasar_lang::debug_at!(#name, [#(#lines),*]))
 }
 
 /// `S::seeds(&value, ..)` for the `Pda`'s seeds type, with `.with_bump(..)`

@@ -119,6 +119,85 @@ macro_rules! kani_only {
     ($($item:item)*) => {};
 }
 
+/// Keeps source-line diagnostics out of non-debug expansions and builds.
+#[doc(hidden)]
+#[cfg(feature = "debug")]
+#[macro_export]
+macro_rules! debug_at {
+    ($name:expr, [$($line:expr),* $(,)?]) => {
+        &$crate::error::At { name: $name, lines: &[$($line),*] }
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "debug"))]
+#[macro_export]
+macro_rules! debug_at {
+    ($name:expr, [$($line:expr),* $(,)?]) => {
+        &$crate::error::At::UNNAMED
+    };
+}
+
+/// Logs an error explanation in `debug` builds; passes `$result` straight
+/// through otherwise.
+#[doc(hidden)]
+#[cfg(feature = "debug")]
+#[macro_export]
+macro_rules! debug_explain {
+    ($result:expr, $error:expr, $at:expr, $help:expr $(,)?) => {
+        $crate::error::explain($result, $error, $at, $help)
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "debug"))]
+#[macro_export]
+macro_rules! debug_explain {
+    ($result:expr, $error:expr, $at:expr, $help:expr $(,)?) => {
+        $result
+    };
+}
+
+/// Logs an address-mismatch explanation in `debug` builds; passes `$result`
+/// straight through otherwise.
+#[doc(hidden)]
+#[cfg(feature = "debug")]
+#[macro_export]
+macro_rules! debug_explain_same {
+    ($result:expr, $before:expr, $found:expr, $between:expr, $expected:expr, $at:expr, $help:expr $(,)?) => {
+        $crate::error::explain_same($result, $before, $found, $between, $expected, $at, $help)
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "debug"))]
+#[macro_export]
+macro_rules! debug_explain_same {
+    ($result:expr, $before:expr, $found:expr, $between:expr, $expected:expr, $at:expr, $help:expr $(,)?) => {
+        $result
+    };
+}
+
+/// Logs a library-constraint explanation in `debug` builds; passes `$result`
+/// straight through otherwise.
+#[doc(hidden)]
+#[cfg(feature = "debug")]
+#[macro_export]
+macro_rules! debug_explain_with {
+    ($result:expr, $why:expr, $at:expr $(,)?) => {
+        $crate::error::explain_with($result, $why, $at)
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "debug"))]
+#[macro_export]
+macro_rules! debug_explain_with {
+    ($result:expr, $why:expr, $at:expr $(,)?) => {
+        $result
+    };
+}
+
 /// Declares the program's address as `ID`.
 #[macro_export]
 macro_rules! declare_id {
