@@ -152,3 +152,32 @@ fn payer_may_also_be_a_readonly_authority_while_its_key_is_borrowed() {
         assert_eq!(payer.lamports(), 99);
     });
 }
+
+#[test]
+fn large_call_runs_out_of_line() {
+    unsafe fn check_large(
+        instruction: *const u8,
+        _: *const u8,
+        infos_len: u64,
+        _: *const u8,
+        signers_len: u64,
+    ) {
+        assert_eq!(infos_len, 0);
+        assert_eq!(signers_len, 0);
+        // SAFETY: the call built an initialized instruction with `INLINE_BUFFERS + 1` bytes.
+        unsafe {
+            let instruction = &*instruction.cast::<SolInstruction>();
+            assert_eq!(*instruction.program_id, <SystemProgram as crate::wrapper::ProgramId>::ID);
+            assert_eq!(instruction.accounts_len, 0);
+            assert_eq!(instruction.data_len, (INLINE_BUFFERS + 1) as u64);
+            let data = slice::from_raw_parts(instruction.data, instruction.data_len as usize);
+            assert_eq!(data, &[42; INLINE_BUFFERS + 1]);
+        }
+    }
+    with_accounts(&[(1, &[])], &[], |cursor| {
+        let program = cursor.load::<Program<SystemProgram>>(false).unwrap();
+        with_invoke(check_large, || {
+            Cpi::new(&program, [], [42; INLINE_BUFFERS + 1]).invoke().unwrap();
+        });
+    });
+}
