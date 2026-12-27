@@ -86,6 +86,24 @@ impl Argument {
     pub const unsafe fn kept(checks: &'static [Enforced]) -> Self {
         Self { checks, after: After::Kept }
     }
+
+    /// Checks made when loading field `F` (its own check, signer, and mutability).
+    pub const fn field<F: Field>(writable: bool) -> Self {
+        Self::checked(Self::field_checks::<F>(writable))
+    }
+
+    /// Like `field`, when the instruction closes the account after the handler.
+    pub const fn closed_field<F: Field>(writable: bool) -> Self {
+        Self::closed(Self::field_checks::<F>(writable))
+    }
+
+    const fn field_checks<F: Field>(writable: bool) -> &'static [Enforced] {
+        if writable {
+            const { &[enforced(F::CHECK, None), enforced(F::SIGNS, None), Enforced::just(MUTABLE_CHECK)] }
+        } else {
+            const { &[enforced(F::CHECK, None), enforced(F::SIGNS, None)] }
+        }
+    }
 }
 
 /// What a function that builds a call does with each argument: the const
@@ -238,9 +256,9 @@ pub const fn made_by_init<F: Field>(made: Option<Check>) -> bool {
     }
 }
 
-/// Whether the handler's calls make the check `F` makes as it loads.
-pub const fn waived_field<F: Field>(vouches: &[(&str, &[Call])], field: &str) -> bool {
-    vouched(vouches, field, F::CHECK, "", None)
+/// Whether the handler's calls in `V` make the check `F` makes as it loads.
+pub const fn waived_field<F: Field, V: Vouches>(field: &str) -> bool {
+    vouched(V::VOUCHES, field, F::CHECK, "", None)
 }
 
 /// `check` about argument `of`, as a call's `ENFORCES` lists it; a check no

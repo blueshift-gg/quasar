@@ -128,6 +128,26 @@ where
     (I::NAME, <I::Accounts as ClientAccounts>::elided::<I>())
 }
 
+/// Records `field`'s elided load check when `waived` holds.
+pub fn push_elided_field<F: crate::field::Field>(out: &mut Vec<String>, field: &str, waived: bool) {
+    if waived {
+        let check = F::CHECK.unwrap_or_default();
+        out.push(format!("{field}: {check}"));
+    }
+}
+
+/// Records `field`'s elided load check when `V` vouches for `F`.
+pub fn record_elided_field<F: crate::field::Field, V: Vouches>(out: &mut Vec<String>, field: &str) {
+    push_elided_field::<F>(out, field, crate::cpi::waived_field::<F, V>(field));
+}
+
+/// Records an elided constraint check when `waived` holds.
+pub fn push_elided(out: &mut Vec<String>, shown: &str, waived: bool) {
+    if waived {
+        out.push(String::from(shown));
+    }
+}
+
 /// Formats each instruction's elided checks, one per line:
 /// `instruction.account: check`.
 pub fn elisions(entries: impl IntoIterator<Item = (&'static str, Vec<String>)>) -> String {
