@@ -7,25 +7,39 @@ use syn::{
     Type, Visibility, ext::IdentExt,
 };
 
-/// `#[instruction(0)]` on `fn make(ctx: Ctx<Make, MakeData>) -> Result<..>`:
-/// the handler as written, and beside it a type of the same name implementing
-/// `Instruction` and `Vouches`, with its discriminator, its builder for clients,
-/// and its call for other programs.
-pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
-    let discriminator = syn::parse::Parser::parse2(crate::account::parse_discriminator, args)?;
-    let (accounts, data) = context_types(&handler)?;
+/// Standalone `#[instruction(..)]` outside a `#[program]` module is rejected:
+/// `#[program]` expands its handlers directly so each instruction's CPI
+/// signature names the program's real marker type.
+pub fn instruction(_args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
+    Err(Error::new_spanned(
+        &handler.sig.ident,
+        "`#[instruction(..)]` handlers must be inside a `#[program]` module",
+    ))
+}
+
+/// Expands one `#[instruction(..)]` handler inside `#[program]`: the handler
+/// as written (with `#[instruction(..)]` stripped), and beside it an
+/// uninhabited type of the same name implementing `Vouches` and `Instruction`,
+/// with its discriminator, its CPI helper naming `program`, and its host
+/// instruction builder.
+fn expand_instruction(
+    handler: &ItemFn,
+    discriminator: &[u8],
+    accounts: &Type,
+    data: &Type,
+    program: &TokenStream,
+) -> TokenStream {
     let name = &handler.sig.ident;
     let raw_name = name.unraw().to_string();
     let vis = &handler.vis;
-    let cfgs: Vec<_> = handler_cfgs(&handler).collect();
+    let cfgs: Vec<_> = handler_cfgs(handler).collect();
     let width = discriminator.len();
     let size = quote!({ #width + <#data as ::quasar_lang::data::InstructionData>::SIZE });
     let doc =
         format!(" The `{raw_name}` instruction: its discriminator, and how to build or call it.");
-    let program = quote!(crate::__Program);
-    let vouches = crate::vouch::expand(&handler, name);
+    let vouches = crate::vouch::expand(handler, name);
 
-    Ok(quote! {
+    quote! {
         // Inlined into the dispatch: each instruction's code runs in one
         // function, which lets the optimizer see across the loads and the
         // handler (measured on the benchmark).
@@ -77,7 +91,7 @@ pub fn instruction(args: TokenStream, handler: ItemFn) -> Result<TokenStream> {
                 }
             }
         }
-    })
+    }
 }
 
 /// The `A` and `D` of a handler's `ctx: Ctx<A>` or `ctx: Ctx<A, D>`.
@@ -107,19 +121,21 @@ fn context_types(handler: &ItemFn) -> Result<(Type, Type)> {
     }
 }
 
-/// `#[program] mod name { .. }`: the module as written, its items at the
-/// crate root, and for every `#[instruction(n)]` handler in it the entrypoint
-/// arm; the program's type for callers, and its IDL.
+/// `#[program] mod name { .. }`: expands every `#[instruction(n)]` handler
+/// inside the module, re-exports each handler at the crate root, defines the
+/// program's marker type for callers, and emits the IDL and entrypoint.
 pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
     if !args.is_empty() {
         return Err(Error::new_spanned(args, "`#[program]` takes no arguments"));
     }
-    let Some((_, items)) = &module.content else {
+    let Some((_, items)) = module.content else {
         return Err(Error::new_spanned(
             &module,
             "`#[program]` needs a module with a body: `mod name { .. }`",
         ));
     };
+    let mod_attrs = &module.attrs;
+    let mod_vis = &module.vis;
     let name = &module.ident;
     let prog_name = name.unraw().to_string();
     if prog_name == "program" {
@@ -135,25 +151,48 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
             "a program module name must produce a valid type identifier in CamelCase",
         )
     })?;
-    reject_nested_instructions(items)?;
+    let program_ty = quote!(crate::program::#program);
+    reject_nested_instructions(&items)?;
 
-    let mut handlers: Vec<(&Ident, Vec<&Attribute>)> = Vec::new();
+    let mut expanded_items: Vec<TokenStream> = Vec::with_capacity(items.len());
+    let mut handler_idents: Vec<Ident> = Vec::new();
+    let mut handler_cfgs_list: Vec<Vec<Attribute>> = Vec::new();
     // Each discriminator, and the handler it belongs to.
-    let mut seen: Vec<(Vec<u8>, &Ident)> = Vec::new();
+    let mut seen: Vec<(Vec<u8>, Ident)> = Vec::new();
     for item in items {
-        let Item::Fn(handler) = item else { continue };
-        let mut attrs = handler.attrs.iter().filter(|attr| is_instruction_attr(attr));
-        let Some(attr) = attrs.next() else {
+        let Item::Fn(mut handler) = item else {
+            expanded_items.push(quote!(#item));
             continue;
         };
-        if let Some(extra) = attrs.next() {
+        let mut positions = handler
+            .attrs
+            .iter()
+            .enumerate()
+            .filter(|(_, attr)| is_instruction_attr(attr))
+            .map(|(index, _)| index);
+        let Some(index) = positions.next() else {
+            expanded_items.push(quote!(#handler));
+            continue;
+        };
+        if let Some(extra_index) = positions.next() {
             return Err(Error::new_spanned(
-                extra,
+                &handler.attrs[extra_index],
                 "a handler has at most one `#[instruction(..)]` attribute",
             ));
         }
+        let attr = handler.attrs.remove(index);
         let discriminator = attr.parse_args_with(crate::account::parse_discriminator)?;
-        let handler_name = &handler.sig.ident;
+        let (accounts, data) = context_types(&handler)?;
+        let handler_name = handler.sig.ident.clone();
+        let raw_handler = handler_name.unraw().to_string();
+        if matches!(raw_handler.as_str(), "program" | "idl" | "elisions") {
+            return Err(Error::new_spanned(
+                &handler_name,
+                format!(
+                    "a handler cannot be named `{raw_handler}` because `#[program]` defines `{raw_handler}` at the crate root"
+                ),
+            ));
+        }
         if let Some((first, _)) = seen.first()
             && first.len() != discriminator.len()
         {
@@ -168,14 +207,22 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
                 format!("discriminator {discriminator:?} is already `{other}`'s"),
             ));
         }
-        seen.push((discriminator, handler_name));
         if !matches!(handler.vis, Visibility::Public(_)) {
             return Err(Error::new_spanned(
-                handler_name,
+                &handler_name,
                 "a handler is `pub`, so clients and other programs can build its instruction",
             ));
         }
-        handlers.push((handler_name, handler_cfgs(handler).collect()));
+        expanded_items.push(expand_instruction(
+            &handler,
+            &discriminator,
+            &accounts,
+            &data,
+            &program_ty,
+        ));
+        seen.push((discriminator, handler_name.clone()));
+        handler_cfgs_list.push(handler_cfgs(&handler).cloned().collect());
+        handler_idents.push(handler_name);
     }
     let Some((first_disc, _)) = seen.first() else {
         return Err(Error::new_spanned(
@@ -184,21 +231,31 @@ pub fn program(args: TokenStream, module: ItemMod) -> Result<TokenStream> {
         ));
     };
     let disc_width = first_disc.len();
-    let cfgs: Vec<&[&Attribute]> = handlers.iter().map(|(_, cfgs)| cfgs.as_slice()).collect();
+    let cfgs: Vec<&[Attribute]> = handler_cfgs_list.iter().map(Vec::as_slice).collect();
     let handlers: Vec<TokenStream> =
-        handlers.iter().map(|(handler, _)| quote!(#name::#handler)).collect();
+        handler_idents.iter().map(|handler| quote!(#name::#handler)).collect();
     let cursor = Ident::new("cursor", Span::mixed_site());
     let data = Ident::new("data", Span::mixed_site());
 
     Ok(quote! {
-        #module
+        #(#mod_attrs)*
+        #mod_vis mod #name {
+            #(#expanded_items)*
+        }
 
-        pub use #name::*;
+        #(
+            #(#cfgs)*
+            pub use #name::#handler_idents;
+        )*
 
         /// This program, for `Program<program::Name>` in a program calling it.
         pub mod program {
             /// Marker type for this program's address.
-            pub type #program = crate::__Program;
+            pub struct #program;
+
+            impl ::quasar_lang::wrapper::ProgramId for #program {
+                const ID: ::quasar_lang::Address = crate::ID;
+            }
         }
 
         const _: () = ::quasar_lang::account::one_width(&[

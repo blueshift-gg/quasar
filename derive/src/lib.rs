@@ -65,8 +65,9 @@ pub fn derive_instruction_data(input: TokenStream) -> TokenStream {
     data::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-/// `#[instruction(0)]` on a handler, `fn name(ctx: Ctx<Accounts, Data>)`:
-/// its discriminator, and a module of its name to build or call it.
+/// `#[instruction(0)]` on a handler inside a `#[program]` module,
+/// `fn name(ctx: Ctx<Accounts, Data>)`: declares its discriminator and
+/// generates its `Instruction` impl, client builder, and CPI helper.
 #[proc_macro_attribute]
 pub fn instruction(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = proc_macro2::TokenStream::from(args);

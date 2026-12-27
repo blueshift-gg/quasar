@@ -7,9 +7,14 @@ pub struct Greet {
     pub user: Signer,
 }
 
-#[instruction]
-pub fn greet(_ctx: Ctx<Greet>) -> Result {
-    Ok(())
+#[program]
+mod greeting {
+    use super::*;
+
+    #[instruction]
+    pub fn greet(_ctx: Ctx<Greet>) -> Result {
+        Ok(())
+    }
 }
 
 fn main() {}

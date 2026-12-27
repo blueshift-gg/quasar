@@ -1,0 +1,5 @@
+error: a handler cannot be named `idl` because `#[program]` defines `idl` at the crate root
+  --> tests/ui/fail/handler_named_idl.rs:15:12
+   |
+15 |     pub fn idl(_ctx: Ctx<Greet>) -> Result {
+   |            ^^^
