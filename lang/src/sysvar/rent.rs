@@ -69,11 +69,21 @@ fn scale(lamports: u64, bits: u64) -> u64 {
         return if frac == 0 { u64::MAX } else { 0 };
     }
 
-    // Normalize and round to 53 bits, ties to even. A carry into bit 53
-    // can stay in the product since the other factor is strictly below 2^53.
-    let zeros = lamports.leading_zeros();
-    let x = lamports << zeros;
-    let a_exp = 63 - i64::from(zeros);
+    // Smaller on SBF than leading_zeros(). Since lamports is nonzero,
+    // at most seven byte shifts and seven bit shifts put its top bit at 63.
+    let mut x = lamports;
+    let mut a_exp = 63i64;
+    while (x >> 56) == 0 {
+        x <<= 8;
+        a_exp = a_exp.wrapping_sub(8);
+    }
+    while (x as i64) >= 0 {
+        x <<= 1;
+        a_exp = a_exp.wrapping_sub(1);
+    }
+
+    // Round to 53 bits, ties to even. A carry into bit 53 can stay in
+    // the product since the other factor is strictly below 2^53.
     let mut a_mant = x >> 11;
     let a_rem = x & 0x7ff;
     if a_rem > 0x400 || (a_rem == 0x400 && (a_mant & 1) != 0) {
@@ -194,6 +204,7 @@ mod tests {
         let lamports_cases = [
             0u64,
             1,
+            2,
             3,
             5,
             7,
@@ -208,6 +219,15 @@ mod tests {
             (1u64 << 53) + 1,
             (1u64 << 53) + 2,
             (1u64 << 53) + 3,
+            // Halfway cases when rounding the input to 53 significant bits.
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) | 0x400,
+            (1u64 << 63) | 0x401,
+            (1u64 << 63) | 0xc00,
+            u64::MAX - 1025,
+            u64::MAX - 1024,
+            u64::MAX - 1023,
             u64::MAX - 1,
             u64::MAX,
         ];
@@ -217,17 +237,28 @@ mod tests {
             1u64,             // smallest positive subnormal
             (1u64 << 52) - 1, // largest positive subnormal
             f64::MIN_POSITIVE.to_bits(),
+            // Around 2^-64, where the largest rounded input first yields 1.
+            (959u64 << 52) - 1,
+            959u64 << 52,
+            (959u64 << 52) + 1,
             (1.0 / 3.0f64).to_bits(),
             0.5f64.to_bits(),
             1.0f64.to_bits() - 1,
             1.0f64.to_bits(),
+            1.0f64.to_bits() + 1,
+            1.0f64.to_bits() + (1 << 31),
             1.0f64.to_bits() + (1 << 26) - 1,
             1.0f64.to_bits() + (1 << 26),
             1.1f64.to_bits(),
             1.5f64.to_bits(),
+            1.5f64.to_bits() + 1,
             2.0f64.to_bits() - 1,
             2.0f64.to_bits(),
             (-1.0f64).to_bits(),
+            // Products at the u64 saturation boundary for inputs 1 and 2.
+            1086u64 << 52,
+            (1087u64 << 52) - 1,
+            1087u64 << 52,
             f64::MAX.to_bits(),
             f64::INFINITY.to_bits(),
             f64::NEG_INFINITY.to_bits(),
