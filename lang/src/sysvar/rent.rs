@@ -35,6 +35,7 @@ impl FixedSysvar for Rent {
 impl Rent {
     /// The lamports an account of `len` bytes needs to be rent exempt:
     /// `(128 + len) · lamports_per_byte_year · exemption_threshold`.
+    #[inline(always)]
     pub fn minimum_balance(&self, len: usize) -> u64 {
         const TWO: u64 = 0x4000_0000_0000_0000;
         const ONE: u64 = 0x3ff0_0000_0000_0000;
@@ -49,7 +50,7 @@ impl Rent {
     }
 }
 
-/// Pure-`u64` equivalent of `(lamports as f64 * f64::from_bits(bits)) as u64`,
+/// Integer equivalent of `(lamports as f64 * f64::from_bits(bits)) as u64`,
 /// avoiding soft-float compiler builtins on SBF.
 #[cold]
 #[inline(never)]
@@ -58,7 +59,7 @@ fn scale(lamports: u64, bits: u64) -> u64 {
     const IMPLICIT_BIT: u64 = 1 << 52;
 
     let sign = bits >> 63;
-    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let exp = ((bits >> 52) & 0x7ff) as i64;
     let frac = bits & MANT_MASK;
 
     if lamports == 0 || sign != 0 || exp == 0 {
@@ -68,70 +69,38 @@ fn scale(lamports: u64, bits: u64) -> u64 {
         return if frac == 0 { u64::MAX } else { 0 };
     }
 
-    // Exact IEEE-754 `lamports as f64`: normalize so bit 63 is set, giving
-    // unbiased exponent `a_exp = 63 - lz` and 53-bit significand `x >> 11` with
-    // the 11 rounded bits in `x & 0x7ff` (all zero when `lamports < 2^53`).
-    // Loop-free so Kani verifies symbolically without unwinding and SBF avoids
-    // `leading_zeros()` software tables (no `clz` opcode).
-    let mut x = lamports;
-    let mut a_exp = 63i32;
-    if (x >> 32) == 0 {
-        a_exp -= 32;
-        x <<= 32;
-    }
-    if (x >> 48) == 0 {
-        a_exp -= 16;
-        x <<= 16;
-    }
-    if (x >> 56) == 0 {
-        a_exp -= 8;
-        x <<= 8;
-    }
-    if (x >> 60) == 0 {
-        a_exp -= 4;
-        x <<= 4;
-    }
-    if (x >> 62) == 0 {
-        a_exp -= 2;
-        x <<= 2;
-    }
-    if (x >> 63) == 0 {
-        a_exp -= 1;
-        x <<= 1;
-    }
+    // Normalize and round to 53 bits, ties to even. A carry into bit 53
+    // can stay in the product since the other factor is strictly below 2^53.
+    let zeros = lamports.leading_zeros();
+    let x = lamports << zeros;
+    let a_exp = 63 - i64::from(zeros);
     let mut a_mant = x >> 11;
     let a_rem = x & 0x7ff;
     if a_rem > 0x400 || (a_rem == 0x400 && (a_mant & 1) != 0) {
         a_mant += 1;
-        if a_mant == (1u64 << 53) {
-            a_mant >>= 1;
-            a_exp += 1;
-        }
     }
 
     let b_mant = IMPLICIT_BIT | frac;
     let b_exp = exp - 1023;
 
-    // 53 × 53 -> 106-bit product `(hi, lo)` in pure `u64` (no `__multi3`).
-    let a_hi = a_mant >> 32;
-    let a_lo = a_mant & 0xffff_ffff;
-    let b_hi = b_mant >> 32;
-    let b_lo = b_mant & 0xffff_ffff;
-    let p0 = a_lo * b_lo;
-    let p1 = a_lo * b_hi;
-    let p2 = a_hi * b_lo;
-    let p3 = a_hi * b_hi;
-    let mid = (p0 >> 32) + p1 + p2;
-    let hi = p3 + (mid >> 32);
-    let lo = (mid << 32) | (p0 & 0xffff_ffff);
+    // Split at 26 bits so the high part of the product starts at bit 52.
+    // The cross products and their sum fit in u64, even if a_mant is 2^53.
+    const MASK: u64 = (1 << 26) - 1;
+    let (a_hi, a_lo) = (a_mant >> 26, a_mant & MASK);
+    let (b_hi, b_lo) = (b_mant >> 26, b_mant & MASK);
+    let low = a_lo * b_lo;
+    let mid = (low >> 26) + a_hi * b_lo + a_lo * b_hi;
+    let hi = a_hi * b_hi + (mid >> 26);
+    let lo = ((mid & MASK) << 26) | (low & MASK);
 
-    // `2^104 <= a_mant * b_mant < 2^106`, so `hi` is in `[2^40, 2^42)`.
-    let (mut q, rem, half, mut p_exp) = if hi >= (1u64 << 41) {
-        ((hi << 11) | (lo >> 53), lo & ((1u64 << 53) - 1), 1u64 << 52, a_exp + b_exp + 1)
+    // The product has 105 or 106 bits. Keep 53 and round once.
+    let mut p_exp = a_exp + b_exp;
+    let (mut q, rem, half) = if hi >= 1 << 53 {
+        p_exp += 1;
+        (hi >> 1, ((hi & 1) << 52) | lo, 1 << 52)
     } else {
-        ((hi << 12) | (lo >> 52), lo & ((1u64 << 52) - 1), 1u64 << 51, a_exp + b_exp)
+        (hi, lo, 1 << 51)
     };
-
     if rem > half || (rem == half && (q & 1) != 0) {
         q += 1;
         if q == (1u64 << 53) {
@@ -231,6 +200,9 @@ mod tests {
             9,
             17,
             3480 * 128,
+            (1 << 26) - 1,
+            1 << 26,
+            (1 << 26) + 1,
             (1u64 << 53) - 1,
             1u64 << 53,
             (1u64 << 53) + 1,
@@ -249,6 +221,8 @@ mod tests {
             0.5f64.to_bits(),
             1.0f64.to_bits() - 1,
             1.0f64.to_bits(),
+            1.0f64.to_bits() + (1 << 26) - 1,
+            1.0f64.to_bits() + (1 << 26),
             1.1f64.to_bits(),
             1.5f64.to_bits(),
             2.0f64.to_bits() - 1,
