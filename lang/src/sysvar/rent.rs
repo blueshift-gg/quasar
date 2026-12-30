@@ -37,8 +37,8 @@ impl Rent {
     /// `(128 + len) · lamports_per_byte_year · exemption_threshold`.
     #[inline(always)]
     pub fn minimum_balance(&self, len: usize) -> u64 {
-        const TWO: u64 = 0x4000_0000_0000_0000;
-        const ONE: u64 = 0x3ff0_0000_0000_0000;
+        const TWO: u64 = 2f64.to_bits();
+        const ONE: u64 = 1f64.to_bits();
         let lamports = (128 + len as u64) * self.lamports_per_byte_year;
         // SBF has no floating point, so the thresholds the runtime uses, 2 and
         // after SIMD-0194 1, are matched by their bits; only others scale.
