@@ -12,10 +12,8 @@ use crate::{
 };
 
 /// `SystemInstruction` variants: a little-endian `u32` index, then the fields.
-const CREATE_ACCOUNT: u32 = 0;
-const ASSIGN: u32 = 1;
 const TRANSFER: u32 = 2;
-const ALLOCATE: u32 = 8;
+const CREATE_ACCOUNT_ALLOW_PREFUND: u32 = 13;
 
 impl Program<SystemProgram> {
     /// Moves lamports out of an account the System Program owns; `from` signs.
@@ -41,31 +39,19 @@ pub(crate) fn transfer_data(lamports: u64) -> [u8; 12] {
 
 fn create_account_data(lamports: u64, space: u64, owner: &Address) -> [u8; 52] {
     let mut data = [0; 52];
-    data[..4].copy_from_slice(&CREATE_ACCOUNT.to_le_bytes());
+    data[..4].copy_from_slice(&CREATE_ACCOUNT_ALLOW_PREFUND.to_le_bytes());
     data[4..12].copy_from_slice(&lamports.to_le_bytes());
     data[12..20].copy_from_slice(&space.to_le_bytes());
     data[20..].copy_from_slice(owner.as_ref());
     data
 }
 
-fn allocate_data(space: u64) -> [u8; 12] {
-    let mut data = [0; 12];
-    data[..4].copy_from_slice(&ALLOCATE.to_le_bytes());
-    data[4..].copy_from_slice(&space.to_le_bytes());
-    data
-}
-
-fn assign_data(owner: &Address) -> [u8; 36] {
-    let mut data = [0; 36];
-    data[..4].copy_from_slice(&ASSIGN.to_le_bytes());
-    data[4..].copy_from_slice(owner.as_ref());
-    data
-}
-
 /// Creates `account`, rent exempt for `space` bytes and owned by `owner`,
 /// signing with `signer` if it is a PDA. `CreateAccount` fails on an account
-/// that holds lamports, which anyone can send to any address, so such an
-/// account is topped up, allocated and assigned instead, as Anchor does.
+/// that holds lamports, which anyone can send to any address, so this calls
+/// `CreateAccountAllowPrefund`, which adds to what the account holds: `payer`
+/// pays only what is missing. The cluster must have SIMD-0312 active, as
+/// mainnet does.
 pub fn create<P: Wrapper, W: Wrapper, const S: usize>(
     system: &Program<SystemProgram>,
     payer: &P,
@@ -76,24 +62,12 @@ pub fn create<P: Wrapper, W: Wrapper, const S: usize>(
     rent: &RentSource,
 ) -> Result {
     let rent = rent.get()?.minimum_balance(space);
-    let held = account.lamports();
-    if held == 0 {
-        // SAFETY: creating an account changes only the payer's lamports.
-        let payer = unsafe { CpiAccount::paying(payer) };
-        let accounts = [payer, CpiAccount::writable(account).signer()];
-        let data = create_account_data(rent, space as u64, owner);
-        return invoke(Cpi::new(system, accounts, data), signer);
-    }
-    if let Some(top_up) = rent.checked_sub(held).filter(|&top_up| top_up > 0) {
-        // SAFETY: a transfer changes only the payer's lamports.
-        let payer = unsafe { CpiAccount::paying(payer) };
-        let accounts = [payer, CpiAccount::writable(account)];
-        invoke(Cpi::new(system, accounts, transfer_data(top_up)), signer)?;
-    }
-    let accounts = [CpiAccount::writable(account).signer()];
-    invoke(Cpi::new(system, accounts, allocate_data(space as u64)), signer)?;
-    let accounts = [CpiAccount::writable(account).signer()];
-    invoke(Cpi::new(system, accounts, assign_data(owner)), signer)
+    let lamports = rent.saturating_sub(account.lamports());
+    // SAFETY: of the payer, creating an account changes only the lamports.
+    let payer = unsafe { CpiAccount::paying(payer) };
+    let accounts = [CpiAccount::writable(account).signer(), payer];
+    let data = create_account_data(lamports, space as u64, owner);
+    invoke(Cpi::new(system, accounts, data), signer)
 }
 
 fn invoke<const N: usize, const D: usize, const S: usize>(

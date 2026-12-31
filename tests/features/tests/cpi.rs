@@ -1,6 +1,6 @@
 use callee::{Purse, Tally};
-use features::{Amount, Counter, ID, Seeded, Seeding, Vault};
-use quasar_lang::{Address, ProgramError, error::Error};
+use features::{Amount, Counter, ID, Profile, Seeded, Seeding, Vault};
+use quasar_lang::{Address, ProgramError, account::capacity, error::Error};
 use quasar_test::{InstructionError, Test};
 
 /// A counter's data: a one-byte discriminator, a `u64` and an address.
@@ -148,18 +148,111 @@ fn a_created_account_is_rent_exempt_and_holds_its_kind() {
 fn an_account_already_holding_lamports_is_still_created() {
     let mut t = Test::new(ID, "features");
     let payer = t.wallet(1_000_000_000);
-    let (address, _) = Address::find_program_address(&[b"counter", payer.as_ref()], &ID);
+    let (address, bump) = Address::find_program_address(&[b"counter", payer.as_ref()], &ID);
     let rent = t.rent(COUNTER_LEN);
 
-    for held in [1, rent + 1] {
+    // PDA (`CreateCounter`): below, equal to, and above rent.
+    for held in [1, rent, rent + 1] {
         let counter = t.set(address, Address::default(), held, vec![]);
+        let payer_before = t.lamports(&payer);
 
-        t.run(features::create_counter::instruction((payer, counter, Address::default()), ()))
+        let outcome = t
+            .run(features::create_counter::instruction((payer, counter, Address::default()), ()))
             .succeeds();
 
-        assert_eq!(t.read::<Counter>(&counter).authority, payer);
+        assert_eq!(t.owner(&counter), ID);
+        let created = t.read::<Counter>(&counter);
+        assert_eq!((created.count, created.authority), (u64::from(bump), payer));
         assert_eq!(t.lamports(&counter), rent.max(held));
+        assert_eq!(payer_before - t.lamports(&payer), rent.saturating_sub(held));
+        assert_eq!(
+            outcome.logs().iter().filter(|line| line.contains("invoke [2]")).count(),
+            1,
+            "{:?}",
+            outcome.logs()
+        );
     }
+
+    // Keypair, fixed-size (`CreateNote`): below, equal to, and above rent.
+    for held in [1, rent, rent + 1] {
+        let note = t.wallet(held);
+        let payer_before = t.lamports(&payer);
+
+        let outcome = t
+            .run(features::create_note::instruction((payer, note, Address::default()), ()))
+            .succeeds();
+
+        assert_eq!(t.owner(&note), ID);
+        let created = t.read::<Counter>(&note);
+        assert_eq!((created.count, created.authority), (0, Address::default()));
+        assert_eq!(t.lamports(&note), rent.max(held));
+        assert_eq!(payer_before - t.lamports(&payer), rent.saturating_sub(held));
+        assert_eq!(
+            outcome.logs().iter().filter(|line| line.contains("invoke [2]")).count(),
+            1,
+            "{:?}",
+            outcome.logs()
+        );
+    }
+
+    // Keypair, variable-size (`CreateProfile`): created at capacity, then
+    // settled down to its encoded length, refunding any excess to the payer.
+    let capacity_rent = t.rent(capacity::<Profile>());
+    let final_len = 1 + (4 + 6) + (4 + 32);
+    let final_rent = t.rent(final_len);
+    for held in [1, final_rent, capacity_rent, capacity_rent + 1] {
+        let profile = t.wallet(held);
+        let owner_before = t.lamports(&payer);
+
+        let outcome = t
+            .run(features::create_profile::instruction((payer, profile, Address::default()), ()))
+            .succeeds();
+
+        assert_eq!(t.owner(&profile), ID);
+        let stored = t.read::<Profile>(&profile);
+        assert_eq!(
+            (stored.name.as_str(), stored.members.as_slice()),
+            ("quasar", [payer].as_slice())
+        );
+        assert_eq!(t.lamports(&profile), final_rent);
+        assert_eq!(t.lamports(&payer) + t.lamports(&profile), owner_before + held);
+        assert_eq!(
+            outcome.logs().iter().filter(|line| line.contains("invoke [2]")).count(),
+            1,
+            "{:?}",
+            outcome.logs()
+        );
+    }
+}
+
+#[test]
+fn creating_an_account_already_in_use_fails() {
+    const ACCOUNT_ALREADY_IN_USE: ProgramError = ProgramError::Custom(0);
+
+    let mut t = Test::new(ID, "features");
+    let payer = t.wallet(1_000_000_000);
+    let (address, _) = Address::find_program_address(&[b"counter", payer.as_ref()], &ID);
+    let system = Address::default();
+
+    // Already created PDA cannot be created again.
+    let counter = t.set(address, system, 0, vec![]);
+    let create = features::create_counter::instruction((payer, counter, system), ());
+    t.run(create.clone()).succeeds();
+    t.run(create.clone()).fails(ACCOUNT_ALREADY_IN_USE);
+
+    // System-owned account with existing data is refused.
+    t.set(address, system, 0, vec![1]);
+    t.run(create.clone()).fails(ACCOUNT_ALREADY_IN_USE);
+
+    // Account owned by another program (even empty, with 0 lamports) is refused.
+    t.set(address, Address::new_unique(), 0, vec![]);
+    t.run(create).fails(ACCOUNT_ALREADY_IN_USE);
+
+    // Already created keypair account cannot be created again.
+    let profile = t.wallet(0);
+    let create = features::create_profile::instruction((payer, profile, system), ());
+    t.run(create.clone()).succeeds();
+    t.run(create).fails(ACCOUNT_ALREADY_IN_USE);
 }
 
 #[test]
