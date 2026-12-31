@@ -131,7 +131,7 @@ fn scale(lamports: u64, bits: u64) -> u64 {
 }
 
 /// Where `init` and settling read the rent: the instruction's `Sysvar<Rent>`
-/// account if it has one, or else the syscall; once, the first time an
+/// account if it has one, or else the syscall, called once, the first time an
 /// account is created or resized.
 pub struct RentSource {
     account: Option<Entry>,
@@ -157,19 +157,25 @@ impl RentSource {
         Self { account, read: Cell::new(self.read.get()) }
     }
 
-    /// Read once, from the account or the syscall.
+    /// From the account, or from the syscall, called once.
     pub fn get(&self) -> Result<Rent> {
-        if let Some(rent) = self.read.get() {
-            return Ok(rent);
-        }
-        let rent = match &self.account {
+        let rent = if let Some(account) = &self.account {
             // SAFETY: `Sysvar<Rent>` checked the account's address, and the
             // runtime keeps the sysvar there valid.
-            Some(account) => Rent::own(unsafe { Rent::view_unchecked(account.data()) }),
-            None => Rent::get()?,
+            Rent::own(unsafe { Rent::view_unchecked(account.data()) })
+        } else if let Some(rent) = self.read.get() {
+            rent
+        } else {
+            let rent = Rent::get()?;
+            self.read.set(Some(rent));
+            rent
         };
-        self.read.set(Some(rent));
         Ok(rent)
+    }
+
+    /// The balance that makes `len` bytes of data rent exempt.
+    pub(crate) fn minimum_balance(&self, len: usize) -> Result<u64> {
+        Ok(self.get()?.minimum_balance(len))
     }
 }
 

@@ -2,7 +2,7 @@
 //! accounts struct.
 
 use crate::{
-    Address, ProgramError, Result,
+    Address, Result,
     account::{Account, Kind, capacity, holds, len},
     cpi::{Cpi, CpiAccount},
     input,
@@ -37,6 +37,7 @@ pub(crate) fn transfer_data(lamports: u64) -> [u8; 12] {
     data
 }
 
+#[inline(always)]
 fn create_account_data(lamports: u64, space: u64, owner: &Address) -> [u8; 52] {
     let mut data = [0; 52];
     data[..4].copy_from_slice(&CREATE_ACCOUNT_ALLOW_PREFUND.to_le_bytes());
@@ -61,15 +62,27 @@ pub fn create<P: Wrapper, W: Wrapper, const S: usize>(
     signer: Option<&SignerSeeds<'_, S>>,
     rent: &RentSource,
 ) -> Result {
-    let rent = rent.get()?.minimum_balance(space);
-    let lamports = rent.saturating_sub(account.lamports());
+    let rent = rent.minimum_balance(space)?;
+    let held = account.lamports();
+    // Cheaper on SBF than `saturating_sub`, which has no instruction (measured).
+    #[allow(clippy::implicit_saturating_sub)]
+    let lamports = if held == 0 {
+        rent
+    } else if held < rent {
+        rent - held
+    } else {
+        0
+    };
     // SAFETY: of the payer, creating an account changes only the lamports.
     let payer = unsafe { CpiAccount::paying(payer) };
     let accounts = [CpiAccount::writable(account).signer(), payer];
     let data = create_account_data(lamports, space as u64, owner);
-    invoke(Cpi::new(system, accounts, data), signer)
+    // Returned as is, the callers would check the result twice (measured).
+    invoke(Cpi::new(system, accounts, data), signer)?;
+    Ok(())
 }
 
+#[inline(always)]
 fn invoke<const N: usize, const D: usize, const S: usize>(
     cpi: Cpi<'_, SystemProgram, N, D>,
     signer: Option<&SignerSeeds<'_, S>>,
@@ -84,6 +97,8 @@ fn invoke<const N: usize, const D: usize, const S: usize>(
 /// the canonical PDA of `seeds`, rent exempt at its layout's length, and returns it
 /// with its bump. With `idempotent`, an account that already holds a `K` is
 /// loaded instead.
+// Inlined, except in debug builds, which it makes slower (measured).
+#[cfg_attr(not(feature = "debug"), inline(always))]
 pub fn init_pda<K: Kind, P: Wrapper, const S: usize>(
     system: &Program<SystemProgram>,
     payer: &P,
@@ -93,10 +108,8 @@ pub fn init_pda<K: Kind, P: Wrapper, const S: usize>(
     rent: &RentSource,
 ) -> Result<(Account<K>, u8)> {
     const { assert!(K::PROGRAM_OWNED, "`init` creates accounts this program owns") };
-    let (address, bump) = seeds.canonical(&K::OWNER)?;
-    if *account.address() != address {
-        return Err(ProgramError::InvalidSeeds);
-    }
+    const { assert!(!UncheckedAccount::ASSIGNED, "a new PDA needs the canonical bump") };
+    let bump = seeds.bump_of(&account, &K::OWNER)?;
     if idempotent {
         match input::existing(account) {
             Ok(existing) => return Ok((existing, bump)),
@@ -105,8 +118,11 @@ pub fn init_pda<K: Kind, P: Wrapper, const S: usize>(
     }
     let signer = seeds.with_bump(bump);
     create(system, payer, &mut account, capacity::<K>(), &K::OWNER, Some(&signer), rent)?;
-    write_discriminator::<K>(&mut account);
-    Ok((Account::created(account.into_entry())?, bump))
+    // SAFETY: `create` gave it `K::OWNER` and `capacity::<K>()` bytes, which
+    // hold the discriminator.
+    unsafe { write_discriminator::<K>(&mut account) };
+    // SAFETY: as above, and the discriminator is written.
+    Ok((unsafe { Account::created(account.into_entry()) }?, bump))
 }
 
 /// `init` on a field without seeds: the new account signs for itself.
@@ -126,8 +142,11 @@ pub fn init<K: Kind, P: Wrapper>(
     }
     let signer = None::<&SignerSeeds<0>>;
     create(system, payer, &mut account, capacity::<K>(), &K::OWNER, signer, rent)?;
-    write_discriminator::<K>(&mut account);
-    Account::created(account.into_entry())
+    // SAFETY: `create` gave it `K::OWNER` and `capacity::<K>()` bytes, which
+    // hold the discriminator.
+    unsafe { write_discriminator::<K>(&mut account) };
+    // SAFETY: as above, and the discriminator is written.
+    unsafe { Account::created(account.into_entry()) }
 }
 
 /// `migrate(from = O), payer = ..` on an `Account<N>` field: an account still
@@ -151,7 +170,7 @@ pub fn migrate<O: Kind, N: Kind + From<O>, P: Wrapper>(
     let old = unsafe { O::read(account.data().get_unchecked(O::DISCRIMINATOR.len()..)) };
     let new = N::from(O::own(old));
     let len = N::DISCRIMINATOR.len() + N::encoded_len(&new.input(), &[])?;
-    let rent = rent.get()?.minimum_balance(len);
+    let rent = rent.minimum_balance(len)?;
     if let Some(top_up) = rent.checked_sub(account.lamports()).filter(|&top_up| top_up > 0) {
         // SAFETY: a transfer changes only the payer's lamports.
         let payer = unsafe { CpiAccount::paying(payer) };
@@ -167,11 +186,17 @@ pub fn migrate<O: Kind, N: Kind + From<O>, P: Wrapper>(
     Ok(unsafe { Account::new_unchecked(account.into_entry()) })
 }
 
-// A loop, not a sliced copy: the slice's bounds check brings in the panic
-// path, about 4.8 KB (measured).
-fn write_discriminator<K: Kind>(account: &mut impl Wrapper) {
-    let data = account.entry_mut().data_mut();
-    for (byte, value) in data.iter_mut().zip(K::DISCRIMINATOR) {
-        *byte = *value;
+/// # Safety
+/// `account`'s data is writable and at least the discriminator long.
+unsafe fn write_discriminator<K: Kind>(account: &mut impl Wrapper) {
+    // Not a slice copy: its bounds check brings in the panic path, about
+    // 4.8 KB (measured).
+    // SAFETY: the caller's; a constant does not overlap the input.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            K::DISCRIMINATOR.as_ptr(),
+            account.entry_mut().data_ptr(),
+            K::DISCRIMINATOR.len(),
+        );
     }
 }

@@ -266,6 +266,22 @@ fn creating_at_an_address_that_is_not_the_pda_fails() {
 }
 
 #[test]
+fn creating_a_pda_at_any_other_bump_fails() {
+    let mut t = Test::new(ID, "features");
+    let payer = t.wallet(1_000_000_000);
+    let seeds: [&[u8]; 2] = [b"counter", payer.as_ref()];
+    let (canonical, _) = Address::find_program_address(&seeds, &ID);
+    for bump in 0..=u8::MAX {
+        let address = Address::derive_address_const(&seeds, Some(bump), &ID);
+        if address != canonical {
+            t.set(address, Address::default(), 0, vec![]);
+            t.run(features::create_counter::instruction((payer, address, Address::default()), ()))
+                .fails(ProgramError::InvalidSeeds);
+        }
+    }
+}
+
+#[test]
 fn lamports_move_from_a_signer_through_the_system_program() {
     let mut t = Test::new(ID, "features");
     let from = t.wallet(1_000_000);

@@ -253,9 +253,16 @@ impl<K: Kind> Account<K> {
     /// An account `init` has just created with `K`'s owner, length and
     /// discriminator: only its content, all zeros, is checked, and not even
     /// that for a kind any bytes can hold.
-    pub(crate) fn created(entry: Entry) -> Result<Self> {
-        // SAFETY: `init` made the data at least the discriminator long.
-        let body = unsafe { entry.data().get_unchecked(K::DISCRIMINATOR.len()..) };
+    ///
+    /// # Safety
+    /// `K::OWNER` owns the account, whose data is `capacity::<K>()` bytes long
+    /// and starts with `K::DISCRIMINATOR`.
+    pub(crate) unsafe fn created(entry: Entry) -> Result<Self> {
+        let prefix = K::DISCRIMINATOR.len();
+        // The length known here, not the account's: the checks fold (measured).
+        let len = capacity::<K>() - prefix;
+        // SAFETY: the data is `capacity::<K>()` bytes long.
+        let body = unsafe { slice::from_raw_parts(entry.data_ptr().add(prefix), len) };
         if !K::ANY_BYTES && K::check(body, &[]).is_err() {
             return Err(ProgramError::InvalidAccountData);
         }

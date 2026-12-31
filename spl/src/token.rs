@@ -561,9 +561,9 @@ impl Init<'_> {
             }
         }
         const { is_token_program::<C>() };
-        let (space, owner) = (size::<TokenAccount>(), *token_program.address());
+        let (space, owner) = (size::<TokenAccount>(), token_program.address());
         let signer = None::<&SignerSeeds<0>>;
-        system::create(system, payer, &mut account, space, &owner, signer, rent)?;
+        system::create(system, payer, &mut account, space, owner, signer, rent)?;
         initialize_account3(token_program, &mut account, self.mint, self.authority.key())
             .invoke()?;
         // SAFETY: the Token program has just made it a token account of this
@@ -651,9 +651,9 @@ pub mod mint {
                 }
             }
             const { is_token_program::<C>() };
-            let (space, owner) = (size::<Mint>(), *token_program.address());
+            let (space, owner) = (size::<Mint>(), token_program.address());
             let signer = None::<&SignerSeeds<0>>;
-            system::create(system, payer, &mut account, space, &owner, signer, rent)?;
+            system::create(system, payer, &mut account, space, owner, signer, rent)?;
             initialize_mint2(token_program, &mut account, self.decimals, self.authority.key())
                 .invoke()?;
             // SAFETY: the Token program has just made it this mint.
