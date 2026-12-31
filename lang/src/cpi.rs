@@ -570,8 +570,8 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
                 data_len: entry.data().len() as u64,
                 data: entry.data_ptr(),
                 owner: entry.owner(),
-                rent_epoch: 0,
-                flags: entry.flags(),
+                rent_epoch: MaybeUninit::uninit(),
+                flags: 0,
             });
         }
         // A copy: a pointer into `self` would reach the syscall, and every
@@ -669,8 +669,11 @@ struct SolAccountInfo {
     data_len: u64,
     data: *mut u8,
     owner: *const crate::Address,
-    rent_epoch: u64,
+    /// Unread by any runtime; a plain `u64`, so left uninitialized.
+    rent_epoch: MaybeUninit<u64>,
     /// `is_signer`, `is_writable` and `executable`, C `bool`s, in its low
-    /// three bytes; the rest is the struct's padding.
+    /// three bytes; the rest is padding. Unread by any runtime (which takes
+    /// privileges from `SolAccountMeta`), but written as 0 because Agave maps
+    /// them as Rust `bool`s under a reference.
     flags: u64,
 }

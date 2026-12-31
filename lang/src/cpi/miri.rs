@@ -49,8 +49,7 @@ unsafe fn inspect(
         for (index, (meta, info)) in metas.iter().zip(infos).enumerate() {
             assert_eq!(*meta.pubkey, *info.key);
             assert_eq!(*info.owner, crate::miri::OWNER);
-            assert_eq!(info.flags, 0x010101);
-            assert_eq!(info.rent_epoch, 0);
+            assert_eq!(info.flags, 0);
             assert_eq!(*info.lamports, 100);
             assert!(meta.is_signer);
             assert_eq!(meta.is_writable, index == 0);
