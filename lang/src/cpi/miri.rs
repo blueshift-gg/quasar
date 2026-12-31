@@ -36,7 +36,8 @@ unsafe fn inspect(
     signers: *const u8,
     signers_len: u64,
 ) {
-    // SAFETY: the call built these initialized structs, arrays and slices.
+    // SAFETY: the call built these valid structs, arrays and slices. Each info's
+    // `rent_epoch` is uninitialized and must not be read.
     unsafe {
         let instruction = &*instruction.cast::<SolInstruction>();
         assert_eq!(*instruction.program_id, <SystemProgram as crate::wrapper::ProgramId>::ID);
@@ -128,7 +129,8 @@ fn variable_data_sends_only_its_prefix_and_rejects_oversize() {
 fn payer_may_also_be_a_readonly_authority_while_its_key_is_borrowed() {
     unsafe fn pay(_: *const u8, infos: *const u8, count: u64, _: *const u8, _: u64) {
         assert_eq!(count, 2);
-        // SAFETY: the call passed two initialized infos pointing to the same payer.
+        // SAFETY: the call passed two valid infos pointing to the same payer. Their
+        // `rent_epoch` is uninitialized and must not be read.
         unsafe {
             let infos = slice::from_raw_parts(infos.cast::<SolAccountInfo>(), 2);
             assert_eq!(infos[0].key, infos[1].key);
