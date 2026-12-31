@@ -31,6 +31,12 @@ fn token_account_of(owner: &Address, mint: &Address) -> Address {
 /// Alice and Bob each hold 1,000,000 of both mints and an empty LP token
 /// account; the pool is initialized with a 0.3% fee.
 fn prepare() -> Test {
+    prepare_holding(0)
+}
+
+/// `prepare`, with `held` lamports already at each address `initialize`
+/// creates an account at.
+fn prepare_holding(held: u64) -> Test {
     let mut t = Test::new(ID, "amm");
     t.add_elf(Token::ID, Test::spl_token_elf());
     for account in [PAYER, ALICE, BOB] {
@@ -47,7 +53,7 @@ fn prepare() -> Test {
         }
     }
     for created in [pool(), VAULT_A, VAULT_B, LP_MINT] {
-        t.set(created, SYSTEM, 0, vec![]);
+        t.set(created, SYSTEM, held, vec![]);
     }
     t.run(initialize(30)).succeeds();
     for owner in [ALICE, BOB] {
@@ -105,6 +111,30 @@ fn swap(owner: Address, amount_in: u64, min_out: u64, a_for_b: bool) -> Instruct
 
 fn amount(t: &Test, account: &Address) -> u64 {
     TokenAccount::unpack(t.data(account)).expect("a token account").amount
+}
+
+#[test]
+fn accounts_already_holding_lamports_are_still_created() {
+    let t = Test::new(ID, "amm");
+    let (mint, token) = (t.rent(Mint::LEN), t.rent(TokenAccount::LEN));
+    for held in [1, mint, token, token + 1] {
+        let t = prepare_holding(held);
+
+        let mut paid = 0;
+        for created in [pool(), VAULT_A, VAULT_B, LP_MINT] {
+            let rent = t.rent(t.data(&created).len());
+            assert_eq!(t.lamports(&created), rent.max(held));
+            paid += rent.saturating_sub(held);
+        }
+        assert_eq!(t.lamports(&PAYER), 10_000_000_000 - paid);
+        for (vault, mint) in [(VAULT_A, MINT_A), (VAULT_B, MINT_B)] {
+            assert_eq!(t.owner(&vault), Token::ID);
+            assert_eq!(t.data(&vault), token_account(&mint, &pool(), 0));
+        }
+        assert_eq!(t.owner(&LP_MINT), Token::ID);
+        let lp_mint = Mint::unpack(t.data(&LP_MINT)).unwrap();
+        assert_eq!((lp_mint.decimals, lp_mint.mint_authority), (6, Some(pool()).into()));
+    }
 }
 
 #[test]

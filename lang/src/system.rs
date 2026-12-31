@@ -51,8 +51,8 @@ fn create_account_data(lamports: u64, space: u64, owner: &Address) -> [u8; 52] {
 /// signing with `signer` if it is a PDA. `CreateAccount` fails on an account
 /// that holds lamports, which anyone can send to any address, so this calls
 /// `CreateAccountAllowPrefund`, which adds to what the account holds: `payer`
-/// pays only what is missing. The cluster must have SIMD-0312 active, as
-/// mainnet does.
+/// pays only what is missing, but must be a writable signer even when nothing
+/// is. The cluster must have SIMD-0312 active, as mainnet does.
 pub fn create<P: Wrapper, W: Wrapper, const S: usize>(
     system: &Program<SystemProgram>,
     payer: &P,
@@ -96,7 +96,7 @@ fn invoke<const N: usize, const D: usize, const S: usize>(
 /// `init` on a `Pda` field with `seeds(..)`: creates the account at
 /// the canonical PDA of `seeds`, rent exempt at its layout's length, and returns it
 /// with its bump. With `idempotent`, an account that already holds a `K` is
-/// loaded instead.
+/// loaded instead. To create, `payer` must be a writable signer (`create`).
 // Inlined, except in debug builds, which it makes slower (measured).
 #[cfg_attr(not(feature = "debug"), inline(always))]
 pub fn init_pda<K: Kind, P: Wrapper, const S: usize>(
@@ -125,7 +125,8 @@ pub fn init_pda<K: Kind, P: Wrapper, const S: usize>(
     Ok((unsafe { Account::created(account.into_entry()) }?, bump))
 }
 
-/// `init` on a field without seeds: the new account signs for itself.
+/// `init` on a field without seeds: the new account signs for itself. To
+/// create, `payer` must be a writable signer (`create`).
 pub fn init<K: Kind, P: Wrapper>(
     system: &Program<SystemProgram>,
     payer: &P,

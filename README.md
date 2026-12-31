@@ -103,6 +103,12 @@ quasar-lang = { path = "../quasar/lang" }
 quasar-test = { path = "../quasar/test" }
 ```
 
+`init` calls the System Program's `CreateAccountAllowPrefund`, so the cluster
+a program runs on must have
+[SIMD-0312](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0312-create-account-allow-prefund.md)
+active, as mainnet, devnet and testnet do. On one without it, such as an older
+local validator, `init` fails with `InvalidInstructionData`.
+
 `cargo build-sbf --tools-version v1.57` builds `target/deploy/<name>.so`. A
 test runs that build under the pinned runtime, and builds each instruction
 with `name::instruction(accounts, data)`:

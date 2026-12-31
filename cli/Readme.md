@@ -155,6 +155,8 @@ Prints an instruction count summary at the end.
 
 Deploy the program to a Solana cluster using the Solana CLI. Uses the cluster and wallet from your Solana CLI config (`solana config get`).
 
+The cluster must have SIMD-0312 active, as mainnet, devnet and testnet do: on an older local validator, `init` fails with `InvalidInstructionData`.
+
 The program binary is auto-detected from `target/deploy/`. The program keypair defaults to `target/deploy/<name>-keypair.json` (generated during `quasar build`).
 
 | Flag | Effect |
