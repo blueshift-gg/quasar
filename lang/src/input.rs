@@ -423,6 +423,9 @@ impl Cursor {
 
     /// Loads `W` from the next entry, or `None` if the client passed the
     /// program's address in its place to mark the account as absent.
+    // Inlined: a call would keep the cursor on the stack in every instruction
+    // of the program, not only in the one that calls it (measured).
+    #[inline(always)]
     pub fn load_optional<W: Wrapper>(&mut self, writable: bool) -> Result<Option<W>> {
         if self.left == 0 {
             return Err(ProgramError::NotEnoughAccountKeys);
