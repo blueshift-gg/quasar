@@ -570,8 +570,8 @@ impl<'a, P: ProgramIds, const N: usize, const D: usize> Cpi<'a, P, N, D> {
                 data_len: entry.data().len() as u64,
                 data: entry.data_ptr(),
                 owner: entry.owner(),
-                rent_epoch: 0,
-                flags: entry.flags(),
+                rent_epoch: MaybeUninit::uninit(),
+                flags: 0,
             });
         }
         // A copy: a pointer into `self` would reach the syscall, and every
@@ -662,6 +662,8 @@ struct SolAccountMeta {
     is_signer: bool,
 }
 
+/// CPI reads neither `rent_epoch` nor `flags` in the runtimes checked: Agave
+/// 3.1.12 to 5.0.0-beta.0 and Firedancer at 56acc057. Older ones could.
 #[repr(C)]
 struct SolAccountInfo {
     key: *const crate::Address,
@@ -669,8 +671,12 @@ struct SolAccountInfo {
     data_len: u64,
     data: *mut u8,
     owner: *const crate::Address,
-    rent_epoch: u64,
+    /// Left unwritten: VM memory is always initialized, so whatever the slot
+    /// holds is a valid `u64` to the runtime.
+    rent_epoch: MaybeUninit<u64>,
     /// `is_signer`, `is_writable` and `executable`, C `bool`s, in its low
-    /// three bytes; the rest is the struct's padding.
+    /// three bytes; the rest is padding. Privileges come from
+    /// `SolAccountMeta`; these are written as 0 because Agave maps them as Rust
+    /// `bool`s under a reference.
     flags: u64,
 }

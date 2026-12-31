@@ -143,13 +143,6 @@ impl Entry {
         });
     }
 
-    /// `is_signer`, `is_writable` and `executable` in the low three bytes, as
-    /// the runtime writes them: 0 or 1. One load and a shift, not three copies.
-    pub(crate) fn flags(&self) -> u64 {
-        // SAFETY: the header starts with these four bytes.
-        u64::from(unsafe { self.0.cast::<u32>().read() } >> 8)
-    }
-
     /// With the `debug` feature, says why before a poisoned handle faults.
     #[inline(always)]
     fn live(&self) {
