@@ -68,7 +68,14 @@ impl Privileges {
 #[inline(always)]
 fn check_header(word: u32, required: Privileges) -> Result {
     let expected = NOT_DUPLICATE as u32 | required.0;
-    if word & expected == expected { Ok(()) } else { Err(header_error(word, required)) }
+    if word & expected == expected {
+        Ok(())
+    } else {
+        // Stops LLVM from hoisting the error code load (`lddw`) onto the
+        // success path before the branch (measured).
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        Err(header_error(word, required))
+    }
 }
 
 /// The first requirement `word` fails, in the order duplicate, signer,
