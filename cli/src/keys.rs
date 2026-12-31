@@ -28,7 +28,7 @@ fn keypair_path(config: &QuasarConfig) -> PathBuf {
 
 /// Read the public key (program ID) from a Solana CLI-compatible keypair file.
 /// The file contains a 64-byte JSON array: [secret(32) | public(32)].
-fn read_program_id(path: &Path) -> Result<String, crate::error::CliError> {
+pub(crate) fn read_program_id(path: &Path) -> Result<String, crate::error::CliError> {
     let json = fs::read_to_string(path).map_err(|e| CliError::io_path("read", path, e))?;
     let bytes: Vec<u8> = serde_json::from_str(&json)
         .map_err(|e| CliError::json_parse(format!("keypair file {}", path.display()), e))?;
@@ -42,14 +42,18 @@ fn read_program_id(path: &Path) -> Result<String, crate::error::CliError> {
     Ok(bs58::encode(&bytes[32..64]).into_string())
 }
 
-/// Find the current `declare_id!("...")` value in src/lib.rs.
-fn current_program_id() -> Option<String> {
-    let source = fs::read_to_string("src/lib.rs").ok()?;
-    // Simple string extraction: find declare_id!("...") pattern
+/// Find the `declare_id!("...")` value in the given Rust source file.
+pub(crate) fn read_declared_program_id(lib_rs: &Path) -> Option<String> {
+    let source = fs::read_to_string(lib_rs).ok()?;
     let marker = "declare_id!(\"";
     let start = source.find(marker)? + marker.len();
     let end = source[start..].find('\"')? + start;
     Some(source[start..end].to_owned())
+}
+
+/// Find the current `declare_id!("...")` value in src/lib.rs.
+fn current_program_id() -> Option<String> {
+    read_declared_program_id(Path::new("src/lib.rs"))
 }
 
 /// Replace the address inside `declare_id!("...")` in src/lib.rs.

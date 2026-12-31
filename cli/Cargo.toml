@@ -14,15 +14,22 @@ name = "quasar"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 clap = { version = "4.0", features = ["derive"] }
 dialoguer = "0.11"
+flate2 = "1"
 quasar-idl = { version = "=0.2.0", path = "../idl" }
 quasar-schema = { version = "=0.2.0", path = "../schema" }
 quasar-profile = { version = "=0.2.0", path = "../profile" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+solana-address = { workspace = true, features = ["curve25519"] }
+solana-instruction.workspace = true
+solana-sdk-ids.workspace = true
 thiserror = "2.0.18"
 toml = "0.8"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
 bs58 = "0.5"

@@ -6,6 +6,12 @@ use {
     },
 };
 
+/// Centralized polling delay shared by file-watch and RPC confirmation loops
+/// so all CLI polling waits remain auditable in one module.
+pub(crate) fn poll_delay(duration: std::time::Duration) {
+    std::thread::sleep(duration);
+}
+
 pub(crate) fn watch_loop<F>(mut run_once: F) -> !
 where
     F: FnMut() -> CliResult,

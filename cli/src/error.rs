@@ -24,6 +24,10 @@ pub enum CliError {
     JsonSerialize { context: &'static str, source: serde_json::Error },
     #[error("prompt failed: {0}")]
     Prompt(#[from] dialoguer::Error),
+    #[error("RPC {method} failed: {message}")]
+    RpcRejected { method: &'static str, message: String },
+    #[error("transaction {signature} failed on-chain: {err}")]
+    TransactionFailed { signature: String, err: String },
     #[error("{0}")]
     Message(String),
     #[error("{message}")]
@@ -45,6 +49,14 @@ impl CliError {
 
     pub fn json_serialize(context: &'static str, source: serde_json::Error) -> Self {
         Self::JsonSerialize { context, source }
+    }
+
+    pub fn rpc_rejected(method: &'static str, message: impl Into<String>) -> Self {
+        Self::RpcRejected { method, message: message.into() }
+    }
+
+    pub fn transaction_failed(signature: impl Into<String>, err: impl Into<String>) -> Self {
+        Self::TransactionFailed { signature: signature.into(), err: err.into() }
     }
 
     pub fn process_failure(message: impl Into<String>, code: i32) -> Self {
