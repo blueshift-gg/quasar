@@ -1,0 +1,5 @@
+error: `zero` cannot be combined with `realloc`
+  --> tests/ui/fail/zero_with_realloc.rs:15:21
+   |
+15 |     #[account(zero, realloc(payer = payer))]
+   |                     ^^^^^^^

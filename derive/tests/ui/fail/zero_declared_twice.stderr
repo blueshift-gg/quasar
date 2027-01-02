@@ -1,0 +1,5 @@
+error: `zero` is declared twice
+  --> tests/ui/fail/zero_declared_twice.rs:12:21
+   |
+12 |     #[account(zero, zero)]
+   |                     ^^^^

@@ -1,0 +1,5 @@
+error: `zero` cannot be combined with `seeds`
+  --> tests/ui/fail/zero_with_seeds.rs:14:21
+   |
+14 |     #[account(zero, seeds(user))]
+   |                     ^^^^^

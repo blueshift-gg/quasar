@@ -1,0 +1,5 @@
+error: `zero` takes no arguments
+  --> tests/ui/fail/zero_with_args.rs:13:15
+   |
+13 |     #[account(zero(payer = user))]
+   |               ^^^^

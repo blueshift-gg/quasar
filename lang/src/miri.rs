@@ -446,3 +446,61 @@ fn variable_sysvars_load_in_place_and_through_syscalls_under_miri() {
         assert_eq!(StakeHistory::get_entry(11).unwrap(), None);
     });
 }
+
+#[test]
+fn zero_claims_fixed_and_variable_accounts_and_rejects_bad_ones() {
+    use crate::{
+        account::capacity,
+        effects::Settle,
+        error::{At, Error},
+        system,
+    };
+
+    // Fixed kind: zeroed account at capacity is claimed, written, and re-claim fails.
+    let fixed = vec![0u8; capacity::<Counter>()];
+    with_accounts(&[(1, &fixed)], &[], |cursor| {
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        let mut claimed = system::zero::<Counter>(raw, &At::UNNAMED).unwrap();
+        assert_eq!(claimed.value(), 0);
+        claimed.set_value(77).unwrap();
+        assert_eq!(claimed.value(), 77);
+        assert_eq!(claimed.data()[0], Counter::DISCRIMINATOR[0]);
+    });
+
+    // Non-zero discriminator is rejected with AccountAlreadyInitialized.
+    let mut nonzero = vec![0u8; capacity::<Counter>()];
+    nonzero[0] = 5;
+    with_accounts(&[(1, &nonzero)], &[], |cursor| {
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        assert_eq!(
+            system::zero::<Counter>(raw, &At::UNNAMED).err(),
+            Some(ProgramError::AccountAlreadyInitialized)
+        );
+    });
+
+    // Wrong length (empty, short, long) is rejected with Error::DataLength.
+    for len in [0, capacity::<Counter>() - 1, capacity::<Counter>() + 1] {
+        let bad = vec![0u8; len];
+        with_accounts(&[(1, &bad)], &[], |cursor| {
+            let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+            assert_eq!(
+                system::zero::<Counter>(raw, &At::UNNAMED).err(),
+                Some(Error::DataLength.into())
+            );
+        });
+    }
+
+    // Variable kind: claimed at capacity, written, and settled to content length.
+    let dynamic = vec![0u8; capacity::<Dynamic>()];
+    with_accounts(&[(1, &dynamic)], &[], |cursor| {
+        let settle = {
+            let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+            let mut claimed = system::zero::<Dynamic>(raw, &At::UNNAMED).unwrap();
+            claimed.set_marker(99).unwrap();
+            claimed.set_label("hi").unwrap();
+            claimed.set_values(&[1, 2]).unwrap();
+            Settle::new(&claimed).expect("variable kind settles")
+        };
+        settle.run().unwrap();
+    });
+}

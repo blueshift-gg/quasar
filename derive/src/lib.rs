@@ -15,6 +15,17 @@ use syn::{DeriveInput, ItemEnum, ItemFn, ItemMod, ItemStruct, Path, parse_macro_
 /// `#[account(..)]` checks run, in the order written, as soon as every field
 /// they name has loaded.
 ///
+/// `#[account(zero)]` claims an account the client already created through the
+/// System Program (owned by this program, sized to `capacity::<K>()`, with a
+/// zeroed discriminator), without a payer, `system_program`, rent read, or
+/// signature. Only the discriminator prefix is checked for zeros (sound because
+/// every kind a program owns has a nonzero discriminator of one shared width,
+/// except data this program itself wrote through `UncheckedAccount` with a zero
+/// prefix). Because no signature is required, create and claim the account in
+/// the same transaction so nobody else can claim it first. Variable-length
+/// kinds shrink to their content after the handler, leaving excess lamports in
+/// the account, and can then grow by at most 10 KiB per instruction.
+///
 /// `#[data(T)]` makes the instruction data, `data`, readable by the
 /// constraints; the handler then takes `Ctx<Self, T>`.
 #[proc_macro_derive(Accounts, attributes(account, data))]

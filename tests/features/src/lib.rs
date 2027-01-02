@@ -54,6 +54,20 @@ pub struct Profile {
     pub members: Vec<Address>,
 }
 
+/// Fixed-size account over 10 KiB: too large for `init` in one CPI, claimed with `zero`.
+#[account(discriminator = 7)]
+pub struct Large {
+    pub head: u64,
+    pub body: [u8; 12_288],
+}
+
+/// Variable-length account whose capacity exceeds 10 KiB.
+#[account(discriminator = 8)]
+pub struct BigProfile {
+    #[max_len(12_288)]
+    pub bytes: Vec<u8>,
+}
+
 /// A counter at an address its creator picks with a seed.
 #[account(discriminator = 3)]
 #[seeds(b"seeded", creator: Address, seed: u64)]
@@ -218,6 +232,51 @@ pub struct IntrospectFlags {
     #[account(mut)]
     pub writable_only: UncheckedAccount,
     pub instructions: Sysvar<Instructions>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimMinimal {
+    #[account(zero)]
+    pub counter: Account<Counter>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimCounter {
+    pub user: Signer,
+    #[account(zero)]
+    pub counter: Account<Counter>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimCounterChecked {
+    pub user: Signer,
+    #[account(zero, check(counter.count() == 0))]
+    pub counter: Account<Counter>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimProfile {
+    pub owner: Signer,
+    #[account(zero)]
+    pub profile: Account<Profile>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimLarge {
+    #[account(zero)]
+    pub large: Account<Large>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimBigProfile {
+    #[account(zero)]
+    pub big: Account<BigProfile>,
+}
+
+#[derive(Accounts)]
+pub struct GrowBigProfile {
+    #[account(mut)]
+    pub big: Account<BigProfile>,
 }
 
 #[derive(Accounts)]
@@ -805,6 +864,58 @@ mod features {
             *slot = u8::from(meta.is_signer()) | (u8::from(meta.is_writable()) << 1);
         }
         set_return_data(&flags);
+        Ok(())
+    }
+
+    #[instruction(35)]
+    pub fn claim_minimal(_ctx: Ctx<ClaimMinimal>) -> Result<()> {
+        Ok(())
+    }
+
+    #[instruction(36)]
+    pub fn claim_counter(mut ctx: Ctx<ClaimCounter, By>) -> Result<()> {
+        let user = *ctx.accounts.user.address();
+        let counter = &mut ctx.accounts.counter;
+        counter.set_authority(user)?;
+        counter.set_count(ctx.data.by)?;
+        Ok(())
+    }
+
+    #[instruction(37)]
+    pub fn claim_profile(mut ctx: Ctx<ClaimProfile>) -> Result<()> {
+        let owner = *ctx.accounts.owner.address();
+        let profile = &mut ctx.accounts.profile;
+        profile.set_name("quasar")?;
+        profile.set_members(&[owner])?;
+        Ok(())
+    }
+
+    #[instruction(38)]
+    pub fn claim_large(mut ctx: Ctx<ClaimLarge, By>) -> Result<()> {
+        ctx.accounts.large.set_head(ctx.data.by)?;
+        Ok(())
+    }
+
+    #[instruction(39)]
+    pub fn claim_big_profile(mut ctx: Ctx<ClaimBigProfile>) -> Result<()> {
+        ctx.accounts.big.set_bytes(&[1, 2, 3, 4])?;
+        Ok(())
+    }
+
+    #[instruction(40)]
+    pub fn grow_big_profile(mut ctx: Ctx<GrowBigProfile, By>) -> Result<()> {
+        static FILL: [u8; 12_288] = [7; 12_288];
+        let slice = FILL.get(..ctx.data.by as usize).ok_or(ProgramError::InvalidInstructionData)?;
+        ctx.accounts.big.set_bytes(slice)?;
+        Ok(())
+    }
+
+    #[instruction(41)]
+    pub fn claim_counter_checked(mut ctx: Ctx<ClaimCounterChecked, By>) -> Result<()> {
+        let user = *ctx.accounts.user.address();
+        let counter = &mut ctx.accounts.counter;
+        counter.set_authority(user)?;
+        counter.set_count(ctx.data.by)?;
         Ok(())
     }
 }
