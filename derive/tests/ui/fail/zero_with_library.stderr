@@ -1,0 +1,5 @@
+error: `zero` cannot be combined with a library constraint
+  --> tests/ui/fail/zero_with_library.rs:13:21
+   |
+13 |     #[account(zero, token(mint = mint))]
+   |                     ^^^^^

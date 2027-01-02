@@ -1,0 +1,5 @@
+error: `zero` cannot be combined with `init`
+  --> tests/ui/fail/init_with_zero.rs:14:36
+   |
+14 |     #[account(init(payer = payer), zero)]
+   |                                    ^^^^

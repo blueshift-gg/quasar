@@ -1,0 +1,5 @@
+error: `zero` cannot be combined with `close`
+  --> tests/ui/fail/zero_with_close.rs:14:21
+   |
+14 |     #[account(zero, close(to = to))]
+   |                     ^^^^^

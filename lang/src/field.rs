@@ -144,7 +144,7 @@ impl<W: Wrapper> Field for W {
 }
 
 impl<W: Wrapper> Field for Option<W> {
-    const INFO: FieldInfo = FieldInfo { width: None, ..W::INFO };
+    const INFO: FieldInfo = W::INFO;
 
     #[inline(always)]
     fn load(cursor: &mut Cursor, writable: bool) -> Result<Self> {
@@ -172,7 +172,7 @@ impl<W: Wrapper> Field for Option<W> {
 }
 
 impl<W: Wrapper> Field for Remaining<W> {
-    const INFO: FieldInfo = FieldInfo { len: None, width: None, rest: true, ..W::INFO };
+    const INFO: FieldInfo = FieldInfo { len: None, rest: true, ..W::INFO };
 
     #[inline(always)]
     fn load(cursor: &mut Cursor, writable: bool) -> Result<Self> {

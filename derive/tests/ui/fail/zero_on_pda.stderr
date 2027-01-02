@@ -1,0 +1,27 @@
+error[E0080]: evaluation panicked: a `Pda` field needs `seeds(..)`
+  --> tests/ui/fail/zero_on_pda.rs:14:16
+   |
+14 |     pub state: Pda<Account<State>>,
+   |                ^^^ evaluation of `_` failed inside this call
+   |
+note: inside `not_pda::<quasar_lang::pda::Pda<quasar_lang::account::Account<State>, State>>`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/lang/src/field.rs
+   |
+   |     assert!(!F::INFO.pda, "a `Pda` field needs `seeds(..)`");
+   |     -------------------------------------------------------- in this macro invocation
+
+error[E0308]: `?` operator has incompatible types
+  --> tests/ui/fail/zero_on_pda.rs:11:10
+   |
+11 | #[derive(Accounts)]
+   |          ^^^^^^^^ expected `Pda<Account<State>, State>`, found `Account<_>`
+   |
+   = note: `?` operator cannot convert from `Account<_>` to `quasar_lang::pda::Pda<Account<State>, State>`
+   = note: expected struct `quasar_lang::pda::Pda<Account<State>, State>`
+              found struct `Account<_>`
+   = note: this error originates in the derive macro `Accounts` (in Nightly builds, run with -Z macro-backtrace for more info)

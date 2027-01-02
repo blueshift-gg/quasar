@@ -106,7 +106,7 @@ fn header_why(word: u32, required: Privileges, name: &str) -> &'static str {
         "mark it as a signer in the instruction (`AccountMeta::new(address, true)`) and sign the transaction with its keypair; if it is a PDA, the program that owns it signs for it with `invoke_signed`"
     } else if missing(Privileges::WRITABLE) {
         head("Immutable", name).text("is read-only in the instruction").log();
-        "the program writes to it (`mut`, `init` or `close`): pass it writable (`AccountMeta::new`, not `AccountMeta::new_readonly`)"
+        "the program writes to it (`mut`, `init`, `zero` or `close`): pass it writable (`AccountMeta::new`, not `AccountMeta::new_readonly`)"
     } else {
         head("NotExecutable", name).text("is not an executable program").log();
         "its field takes a program: pass the program's address"

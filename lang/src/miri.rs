@@ -446,3 +446,151 @@ fn variable_sysvars_load_in_place_and_through_syscalls_under_miri() {
         assert_eq!(StakeHistory::get_entry(11).unwrap(), None);
     });
 }
+
+#[test]
+fn zero_claims_fixed_accounts_and_rejects_bad_ones() {
+    use crate::{
+        account::capacity,
+        error::{At, Error},
+        system,
+    };
+
+    #[derive(zeropod::ZeroPod)]
+    struct Wide {
+        value: u64,
+    }
+
+    impl Kind for Wide {
+        const OWNER: Address = OWNER;
+        const DISCRIMINATOR: &'static [u8] = &[0, 9];
+        const PROGRAM_OWNED: bool = true;
+    }
+
+    #[derive(zeropod::ZeroPod)]
+    struct Flagged {
+        active: bool,
+        value: u64,
+    }
+
+    impl Kind for Flagged {
+        const OWNER: Address = OWNER;
+        const DISCRIMINATOR: &'static [u8] = &[7];
+        const PROGRAM_OWNED: bool = true;
+    }
+
+    // Fixed kind: zeroed account at capacity is claimed, written, and re-claim fails.
+    let fixed = vec![0u8; capacity::<Counter>()];
+    let mut after_claim = Vec::new();
+    with_accounts(&[(1, &fixed)], &[], |cursor| {
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        let mut claimed = system::zero::<Counter, _>(raw, &At::UNNAMED).unwrap();
+        assert_eq!(claimed.value(), 0);
+        claimed.set_value(77).unwrap();
+        assert_eq!(claimed.value(), 77);
+        assert_eq!(claimed.data()[0], Counter::DISCRIMINATOR[0]);
+        after_claim.extend_from_slice(claimed.data());
+    });
+    with_accounts(&[(1, &after_claim)], &[], |cursor| {
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        assert_eq!(
+            system::zero::<Counter, _>(raw, &At::UNNAMED).err(),
+            Some(ProgramError::AccountAlreadyInitialized)
+        );
+    });
+
+    // Multi-byte discriminator: both bytes are checked for zero and both are written.
+    let zero_wide = vec![0u8; capacity::<Wide>()];
+    with_accounts(&[(1, &zero_wide)], &[], |cursor| {
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        let claimed = system::zero::<Wide, _>(raw, &At::UNNAMED).unwrap();
+        assert_eq!(&claimed.data()[..2], Wide::DISCRIMINATOR);
+    });
+    for bad_prefix in [[1u8, 0], [0, 1], [0, 9]] {
+        let mut nonzero = vec![0u8; capacity::<Wide>()];
+        nonzero[..2].copy_from_slice(&bad_prefix);
+        with_accounts(&[(1, &nonzero)], &[], |cursor| {
+            let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+            assert_eq!(
+                system::zero::<Wide, _>(raw, &At::UNNAMED).err(),
+                Some(ProgramError::AccountAlreadyInitialized)
+            );
+        });
+    }
+
+    // Wrong length (empty, short, long) is rejected with Error::DataLength.
+    for len in [0, capacity::<Counter>() - 1, capacity::<Counter>() + 1] {
+        let bad = vec![0u8; len];
+        with_accounts(&[(1, &bad)], &[], |cursor| {
+            let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+            assert_eq!(
+                system::zero::<Counter, _>(raw, &At::UNNAMED).err(),
+                Some(Error::DataLength.into())
+            );
+        });
+    }
+
+    // Zero lamports is rejected with AccountNotRentExempt.
+    {
+        let data_len = capacity::<Counter>();
+        let bytes = 8 + entry_size(data_len);
+        let mut input = vec![0u64; bytes / 8];
+        input[0] = 1;
+        let base = input.as_mut_ptr().cast::<u8>();
+        let header = Header {
+            dup: NOT_DUPLICATE,
+            is_signer: 0,
+            is_writable: 1,
+            executable: 0,
+            resize_delta: 0,
+            key: Address::new_from_array([1; 32]),
+            owner: OWNER,
+            lamports: 0,
+            data_len: data_len as u64,
+        };
+        // SAFETY: aligned buffer holds one entry with zeroed data of `data_len`.
+        unsafe { base.add(8).cast::<Header>().write(header) };
+        // SAFETY: `input` follows ABIv1 and outlives `cursor`.
+        let mut cursor = unsafe { Cursor::new(base, &SystemProgram::ID) };
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        assert_eq!(
+            system::zero::<Counter, _>(raw, &At::UNNAMED).err(),
+            Some(ProgramError::AccountNotRentExempt)
+        );
+    }
+
+    // Invalid body is rejected BEFORE writing the discriminator (buffer stays zeroed).
+    {
+        let data_len = capacity::<Flagged>();
+        let bytes = 8 + entry_size(data_len);
+        let mut input = vec![0u64; bytes / 8];
+        input[0] = 1;
+        let base = input.as_mut_ptr().cast::<u8>();
+        let header = Header {
+            dup: NOT_DUPLICATE,
+            is_signer: 0,
+            is_writable: 1,
+            executable: 0,
+            resize_delta: 0,
+            key: Address::new_from_array([1; 32]),
+            owner: OWNER,
+            lamports: 100,
+            data_len: data_len as u64,
+        };
+        // SAFETY: aligned buffer holds one entry with `data_len` bytes of data.
+        unsafe {
+            base.add(8).cast::<Header>().write(header);
+            // `bool` byte = 2 is invalid; discriminator byte 0 remains 0.
+            *base.add(8 + size_of::<Header>() + 1) = 2;
+        }
+        // SAFETY: `input` follows ABIv1 and outlives `cursor`.
+        let mut cursor = unsafe { Cursor::new(base, &SystemProgram::ID) };
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        assert_eq!(
+            system::zero::<Flagged, _>(raw, &At::UNNAMED).err(),
+            Some(ProgramError::InvalidAccountData)
+        );
+        // SAFETY: `cursor` and `raw` are gone; inspect the raw discriminator byte.
+        let disc = unsafe { *base.add(8 + size_of::<Header>()) };
+        assert_eq!(disc, 0, "failed zero claim must not write discriminator");
+    }
+}

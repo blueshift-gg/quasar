@@ -1,11 +1,12 @@
-//! The System Program: transfers, account creation, and the `init` step of an
-//! accounts struct.
+//! The System Program: transfers, account creation, and the `init`, `migrate`
+//! and `zero` steps of an accounts struct.
 
 use crate::{
-    Address, Result,
-    account::{Account, Kind, capacity, holds, len},
+    Address, ProgramError, Result,
+    account::{Account, Kind, capacity, holds, is_zeroed, len},
     cpi::{Cpi, CpiAccount},
-    input,
+    error::Error,
+    input::{self, Entry},
     pda::{Seeds, SignerSeeds},
     sysvar::RentSource,
     wrapper::{Program, Signer, SystemProgram, UncheckedAccount, Wrapper},
@@ -160,7 +161,13 @@ pub fn migrate<O: Kind, N: Kind + From<O>, P: Wrapper>(
     mut account: UncheckedAccount,
     rent: &RentSource,
 ) -> Result<Account<N>> {
-    const { assert!(O::PROGRAM_OWNED && N::PROGRAM_OWNED, "only this program's kinds migrate") };
+    const {
+        assert!(O::PROGRAM_OWNED && N::PROGRAM_OWNED, "only this program's kinds migrate");
+        assert!(
+            O::DISCRIMINATOR.len() == N::DISCRIMINATOR.len(),
+            "the account kinds a program owns share one discriminator width"
+        );
+    };
     let fits = len::<O>().is_none_or(|len| account.data().len() == len);
     if !(fits && holds::<O>(account.entry())) {
         // Already an `N`, or neither. The privileges were checked as the
@@ -187,6 +194,125 @@ pub fn migrate<O: Kind, N: Kind + From<O>, P: Wrapper>(
     Ok(unsafe { Account::new_unchecked(account.into_entry()) })
 }
 
+/// Fails to compile for `zero` on an account this program does not own or
+/// whose size varies.
+pub const fn zeroable<W: Wrapper>() {
+    assert!(W::PROGRAM_OWNED, "`zero` claims accounts this program owns");
+    assert!(!W::RESIZES, "`zero` is for fixed-size account kinds");
+}
+
+/// `zero` on an `Account<K>` field: claims a fixed-size account the client
+/// already created (owned by this program, sized to `capacity::<K>()`, with
+/// nonzero lamports, an all-zero discriminator prefix, and a valid body for
+/// `K`), then writes `K::DISCRIMINATOR`.
+///
+/// `account` must be loaded writable, as `#[account(zero)]` does, and as a
+/// `Signer` unless it cannot sign: anyone can claim an unsigned account, and
+/// be recorded as its owner, between the transaction that creates it and the
+/// one that claims it.
+///
+/// Only the discriminator prefix is checked for zeros, not the whole body (a
+/// 10 MiB account cannot be scanned). Any account owned by this program of
+/// length `capacity::<K>()` with an all-zero discriminator prefix and a valid
+/// body will be claimed — including accounts left by an earlier deployment,
+/// another framework, `UncheckedAccount` writes, or kinds read only by hand
+/// outside `#[program]` accounts structs (`account::one_width`).
+///
+/// Lamports are checked for nonzero rather than reading the `Rent` sysvar:
+/// the Solana runtime rejects any new or rent-exempt account that ends a
+/// transaction with a nonzero balance below the rent-exempt minimum, whereas
+/// a zero-lamport account would be silently purged at transaction end. Note
+/// that pre-existing rent-paying accounts (on clusters that still allow them)
+/// and single-instruction test harnesses such as Mollusk do not enforce the
+/// rent-exempt minimum on nonzero balances.
+#[inline(always)]
+pub fn zero<K: Kind, W: Wrapper>(mut account: W, at: &crate::error::At) -> Result<Account<K>> {
+    const {
+        assert!(K::PROGRAM_OWNED, "`zero` claims accounts this program owns");
+        assert!(K::SIZE.is_some(), "`zero` is for fixed-size account kinds");
+        assert!(
+            !K::DISCRIMINATOR.is_empty() && !is_zeroed(K::DISCRIMINATOR),
+            "`zero` needs a non-empty, nonzero discriminator"
+        );
+    };
+    let data = account.data();
+    let rejected = if *account.owner() != K::OWNER {
+        Some(ProgramError::IllegalOwner)
+    } else if data.len() != capacity::<K>() {
+        Some(Error::DataLength.into())
+    } else if data.iter().take(K::DISCRIMINATOR.len()).any(|&byte| byte != 0) {
+        Some(ProgramError::AccountAlreadyInitialized)
+    } else if account.lamports() == 0 {
+        Some(ProgramError::AccountNotRentExempt)
+    } else {
+        None
+    };
+    if let Some(error) = rejected {
+        if cfg!(feature = "debug") {
+            crate::error::located(at, zero_why::<K>(account.entry(), at.name));
+        }
+        return Err(error);
+    }
+    // Validate the body before writing the discriminator so a failed call
+    // leaves the account data untouched.
+    // SAFETY: `data.len() == capacity::<K>()`.
+    if let Err(error) = unsafe { Account::<K>::check_body(account.entry()) } {
+        if cfg!(feature = "debug") {
+            crate::error::located(at, zero_body_why(at.name));
+        }
+        return Err(error);
+    }
+    // SAFETY: `account` is owned exclusively here, its input buffer is
+    // writable, and `data.len() == capacity::<K>() >= K::DISCRIMINATOR.len()`.
+    unsafe { write_discriminator::<K>(&mut account) };
+    // SAFETY: `*account.owner() == K::OWNER`, its data is `capacity::<K>()`
+    // bytes long, starts with `K::DISCRIMINATOR`, and its body was validated.
+    Ok(unsafe { Account::new_unchecked(account.into_entry()) })
+}
+
+#[cold]
+#[inline(never)]
+fn zero_why<K: Kind>(entry: &Entry, name: &str) -> &'static str {
+    use crate::error::head;
+    if *entry.owner() != K::OWNER {
+        head("IllegalOwner", name)
+            .text("is owned by ")
+            .key(entry.owner())
+            .text(", expected ")
+            .key(&K::OWNER)
+            .log();
+        "create the account through the System Program owned by this program before claiming it with `zero`"
+    } else if entry.data().len() != capacity::<K>() {
+        head("DataLength", name)
+            .text("has ")
+            .number(entry.data().len() as u64)
+            .text(" bytes of data, expected ")
+            .number(capacity::<K>() as u64)
+            .log();
+        "create the account at the kind's full capacity before claiming it with `zero`"
+    } else if entry.data().iter().take(K::DISCRIMINATOR.len()).any(|&byte| byte != 0) {
+        let found = entry.data().get(..K::DISCRIMINATOR.len()).unwrap_or(&[]);
+        head("AccountAlreadyInitialized", name)
+            .text("starts with ")
+            .bytes(found)
+            .text(", expected all zeros")
+            .log();
+        "the account has already been initialized or holds another kind: pass a newly created zeroed account"
+    } else {
+        head("AccountNotRentExempt", name).text("has 0 lamports").log();
+        "fund the account with at least its rent-exempt minimum balance when creating it so the runtime does not purge it at transaction end"
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn zero_body_why(name: &str) -> &'static str {
+    crate::error::head("InvalidAccountData", name)
+        .text("does not hold a valid value of its type")
+        .log();
+    "zero bytes are not a valid value for this kind, or the account's body holds invalid data"
+}
+
 /// # Safety
 /// `account`'s data is writable and at least the discriminator long.
 unsafe fn write_discriminator<K: Kind>(account: &mut impl Wrapper) {
@@ -199,5 +325,72 @@ unsafe fn write_discriminator<K: Kind>(account: &mut impl Wrapper) {
             account.entry_mut().data_ptr(),
             K::DISCRIMINATOR.len(),
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::{
+        error::At,
+        input::{Cursor, Header, NOT_DUPLICATE, entry_size},
+        wrapper::ProgramId,
+    };
+
+    #[derive(zeropod::ZeroPod)]
+    struct Probe {
+        value: u64,
+    }
+
+    impl Kind for Probe {
+        const OWNER: Address = Address::new_from_array([7; 32]);
+        const DISCRIMINATOR: &'static [u8] = &[0, 9];
+        const PROGRAM_OWNED: bool = true;
+    }
+
+    const INPUT_WORDS: usize = (size_of::<u64>() + entry_size(16)) / size_of::<u64>();
+
+    #[kani::proof]
+    fn zero_claims_exactly_when_owner_capacity_and_zero_discriminator_match() {
+        let mut input = [0u64; INPUT_WORDS];
+        input[0] = 1;
+        let owner_byte: u8 = kani::any();
+        let data_len: u64 = kani::any();
+        kani::assume(data_len <= 16);
+        let lamports: u64 = kani::any();
+        let first_byte: u8 = kani::any();
+        let second_byte: u8 = kani::any();
+        let bytes = input.as_mut_ptr().cast::<u8>();
+        let header = Header {
+            dup: NOT_DUPLICATE,
+            is_signer: 0,
+            is_writable: 1,
+            executable: 0,
+            resize_delta: 0,
+            key: Address::default(),
+            owner: Address::new_from_array([owner_byte; 32]),
+            lamports,
+            data_len,
+        };
+        // SAFETY: the header fits after the count, inside the buffer.
+        unsafe { bytes.add(size_of::<u64>()).cast::<Header>().write(header) };
+        // SAFETY: the data starts right after the header, inside the buffer.
+        unsafe {
+            *bytes.add(size_of::<u64>() + size_of::<Header>()) = first_byte;
+            *bytes.add(size_of::<u64>() + size_of::<Header>() + 1) = second_byte;
+        }
+        // SAFETY: the buffer is laid out like the runtime's input.
+        let mut cursor = unsafe { Cursor::new(bytes, &SystemProgram::ID) };
+        let raw = cursor.load::<UncheckedAccount>(true).unwrap();
+        let claimed = zero::<Probe, _>(raw, &At::UNNAMED);
+        let expected = owner_byte == 7
+            && data_len as usize == capacity::<Probe>()
+            && first_byte == 0
+            && second_byte == 0
+            && lamports != 0;
+        assert_eq!(claimed.is_ok(), expected);
+        if let Ok(account) = claimed {
+            assert_eq!(&account.data()[..2], Probe::DISCRIMINATOR);
+        }
     }
 }

@@ -1,0 +1,5 @@
+error: expected `unsigned`
+  --> tests/ui/fail/zero_with_args.rs:13:20
+   |
+13 |     #[account(zero(payer = user))]
+   |                    ^^^^^

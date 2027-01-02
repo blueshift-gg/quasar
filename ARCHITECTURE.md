@@ -36,7 +36,7 @@ uses every feature once, and `tests/callee` is the program it calls.
    writable and executable flags, in one `u32` compare, then its length, then
    what `W` promises. A check runs as soon as every field it names has
    loaded, in the order written; `seeds(..)` turns the account into its
-   `Pda`, and `init` and `migrate` run after every load.
+   `Pda`, and `init`, `migrate` and `zero` run after every load.
 4. **Handler**, an ordinary function over `Ctx<A, D>`, inlined into the
    dispatch.
 5. **Deferred effects**, only if the handler succeeded: `close(to = ..)`, and
@@ -51,13 +51,13 @@ uses every feature once, and `tests/callee` is the program it calls.
   `Entry`s never alias; `Entry` is not `Clone`.
 - **Only checks make wrappers.** `Wrapper::from_entry` and `Wrapper::kept`
   need a `Checked` token that only this crate can make: the cursor, a
-  recheck after a call, and `init`.
+  recheck after a call, `init`, `migrate` and `zero`.
 - **Each check once.** What the program has just written (an account `init`
-  created, a layout `migrate` wrote) or what the owning program has just
-  guaranteed (a token account the Token program initialized or kept through a
-  transfer) is not checked again; what nothing guarantees is checked exactly
-  once. The rent is read once per instruction, from its `Sysvar<Rent>` if it
-  has one.
+  created, a layout `migrate` wrote, the discriminator `zero` wrote) or what
+  the owning program has just guaranteed (a token account the Token program
+  initialized or kept through a transfer) is not checked again; what nothing
+  guarantees is checked exactly once. The rent is read once per instruction,
+  from its `Sysvar<Rent>` if it has one.
 - **Lengths.** `Account<K>` requires the length of a fixed `K`, so a
   truncated account cannot be read past its end; a variable `K` is at least
   its fixed part and passes ZeroPod's validation, and its field lengths sit

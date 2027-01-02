@@ -108,7 +108,7 @@ const fn assigned(owners: &[Address]) -> bool {
 
 /// Whether `bytes` are all zero, as in an account anyone can create with this
 /// program as its owner.
-const fn is_zeroed(bytes: &[u8]) -> bool {
+pub(crate) const fn is_zeroed(bytes: &[u8]) -> bool {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] != 0 {
@@ -250,14 +250,11 @@ fn room<K: Kind>(entry: &Entry) -> (*mut u8, usize) {
 }
 
 impl<K: Kind> Account<K> {
-    /// An account `init` has just created with `K`'s owner, length and
-    /// discriminator: only its content, all zeros, is checked, and not even
-    /// that for a kind any bytes can hold.
+    /// Whether `entry`'s body (after `K::DISCRIMINATOR`) is a valid `K`.
     ///
     /// # Safety
-    /// `K::OWNER` owns the account, whose data is `capacity::<K>()` bytes long
-    /// and starts with `K::DISCRIMINATOR`.
-    pub(crate) unsafe fn created(entry: Entry) -> Result<Self> {
+    /// `entry`'s data is `capacity::<K>()` bytes long.
+    pub(crate) unsafe fn check_body(entry: &Entry) -> Result {
         let prefix = K::DISCRIMINATOR.len();
         // The length known here, not the account's: the checks fold (measured).
         let len = capacity::<K>() - prefix;
@@ -270,8 +267,21 @@ impl<K: Kind> Account<K> {
         if !K::validate(unsafe { K::view_unchecked(body) }) {
             return Err(ProgramError::InvalidAccountData);
         }
-        // SAFETY: `init` gave it `K`'s owner and discriminator, and the body
-        // is valid.
+        Ok(())
+    }
+
+    /// An account `init` has just created with `K`'s owner, length and
+    /// discriminator: only its content is checked, and not even that for a kind
+    /// any bytes can hold.
+    ///
+    /// # Safety
+    /// `K::OWNER` owns the account, whose data is `capacity::<K>()` bytes long
+    /// and starts with `K::DISCRIMINATOR`.
+    pub(crate) unsafe fn created(entry: Entry) -> Result<Self> {
+        // SAFETY: `entry`'s data is `capacity::<K>()` bytes long.
+        unsafe { Self::check_body(&entry) }?;
+        // SAFETY: the caller gave it `K`'s owner and discriminator, and the
+        // body is valid.
         Ok(unsafe { Self::new_unchecked(entry) })
     }
 

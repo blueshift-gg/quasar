@@ -1,0 +1,16 @@
+error[E0080]: evaluation panicked: `zero` is for fixed-size account kinds
+  --> tests/ui/fail/zero_variable_length.rs:14:18
+   |
+14 |     pub profile: Account<Profile>,
+   |                  ^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `zeroable::<quasar_lang::account::Account<Profile>>`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/lang/src/system.rs
+   |
+   |     assert!(!W::RESIZES, "`zero` is for fixed-size account kinds");
+   |     -------------------------------------------------------------- in this macro invocation

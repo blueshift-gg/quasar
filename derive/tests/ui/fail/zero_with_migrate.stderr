@@ -1,0 +1,5 @@
+error: `migrate` cannot be combined with `zero`
+  --> tests/ui/fail/zero_with_migrate.rs:25:21
+   |
+25 |     #[account(zero, migrate(from = StateV1, payer = payer))]
+   |                     ^^^^^^^
