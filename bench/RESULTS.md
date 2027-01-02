@@ -44,7 +44,7 @@ A by `take`.
 | Implementation | make (CU) | take (CU) | refund (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|
 | Quasar, this repository | 20810 | 22797 | 10581 | 21352 |
-| the same, built with `debug` | 21875 | 23892 | 11149 | 83568 |
+| the same, built with `debug` | 21875 | 23892 | 11149 | 83576 |
 | Quasar master (b0de7db) | 21002 | 22872 | 10574 | 41584 |
 
 ## Multisig
@@ -67,7 +67,7 @@ LP mint; the deposit is the first.
 | Implementation | initialize (CU) | deposit (CU) | swap (CU) | withdraw (CU) | binary (bytes) |
 |---|---:|---:|---:|---:|---:|
 | Quasar, this repository | 19778 | 17693 | 12048 | 17887 | 35384 |
-| the same, built with `debug` | 20984 | 18968 | 12929 | 19109 | 104912 |
+| the same, built with `debug` | 20984 | 18968 | 12929 | 19109 | 104920 |
 
 ## On p-token
 

@@ -61,11 +61,11 @@ pub struct Large {
     pub body: [u8; 12_288],
 }
 
-/// Variable-length account whose capacity exceeds 10 KiB.
+/// Fixed-size account with a `bool` field so invalid body bytes are rejected.
 #[account(discriminator = 8)]
-pub struct BigProfile {
-    #[max_len(12_288)]
-    pub bytes: Vec<u8>,
+pub struct Flagged {
+    pub active: bool,
+    pub value: u64,
 }
 
 /// A counter at an address its creator picks with a seed.
@@ -240,6 +240,13 @@ pub struct ClaimMinimal {
     pub counter: Account<Counter>,
 }
 
+/// For an address without a key, as `createAccountWithSeed` makes.
+#[derive(Accounts)]
+pub struct ClaimUnsigned {
+    #[account(zero(unsigned))]
+    pub counter: Account<Counter>,
+}
+
 #[derive(Accounts)]
 pub struct ClaimCounter {
     pub user: Signer,
@@ -255,10 +262,10 @@ pub struct ClaimCounterChecked {
 }
 
 #[derive(Accounts)]
-pub struct ClaimProfile {
+pub struct ClaimFlagged {
     pub owner: Signer,
     #[account(zero)]
-    pub profile: Account<Profile>,
+    pub flagged: Account<Flagged>,
 }
 
 #[derive(Accounts)]
@@ -268,15 +275,31 @@ pub struct ClaimLarge {
 }
 
 #[derive(Accounts)]
-pub struct ClaimBigProfile {
+pub struct ClaimTwo {
     #[account(zero)]
-    pub big: Account<BigProfile>,
+    pub first: Account<Counter>,
+    #[account(mut, zero)]
+    pub second: Account<Flagged>,
 }
 
 #[derive(Accounts)]
-pub struct GrowBigProfile {
+#[data(By)]
+pub struct ClaimWithInit {
     #[account(mut)]
-    pub big: Account<BigProfile>,
+    pub payer: Signer,
+    #[account(zero, check(counter.count() == 0), check(data.by == 7))]
+    pub counter: Account<Counter>,
+    #[account(init(payer = payer))]
+    pub profile: Account<Profile>,
+    pub system_program: Program<SystemProgram>,
+}
+
+#[derive(Accounts)]
+pub struct CloseCounter {
+    #[account(mut, close(to = to))]
+    pub counter: Account<Counter>,
+    #[account(mut)]
+    pub to: UncheckedAccount,
 }
 
 #[derive(Accounts)]
@@ -882,11 +905,10 @@ mod features {
     }
 
     #[instruction(37)]
-    pub fn claim_profile(mut ctx: Ctx<ClaimProfile>) -> Result<()> {
-        let owner = *ctx.accounts.owner.address();
-        let profile = &mut ctx.accounts.profile;
-        profile.set_name("quasar")?;
-        profile.set_members(&[owner])?;
+    pub fn claim_flagged(mut ctx: Ctx<ClaimFlagged, By>) -> Result<()> {
+        let flagged = &mut ctx.accounts.flagged;
+        flagged.set_active(true)?;
+        flagged.set_value(ctx.data.by)?;
         Ok(())
     }
 
@@ -897,16 +919,17 @@ mod features {
     }
 
     #[instruction(39)]
-    pub fn claim_big_profile(mut ctx: Ctx<ClaimBigProfile>) -> Result<()> {
-        ctx.accounts.big.set_bytes(&[1, 2, 3, 4])?;
+    pub fn claim_two(mut ctx: Ctx<ClaimTwo>) -> Result<()> {
+        ctx.accounts.first.set_count(11)?;
+        ctx.accounts.second.set_active(true)?;
+        ctx.accounts.second.set_value(22)?;
         Ok(())
     }
 
     #[instruction(40)]
-    pub fn grow_big_profile(mut ctx: Ctx<GrowBigProfile, By>) -> Result<()> {
-        static FILL: [u8; 12_288] = [7; 12_288];
-        let slice = FILL.get(..ctx.data.by as usize).ok_or(ProgramError::InvalidInstructionData)?;
-        ctx.accounts.big.set_bytes(slice)?;
+    pub fn claim_with_init(mut ctx: Ctx<ClaimWithInit, By>) -> Result<()> {
+        ctx.accounts.counter.set_count(ctx.data.by)?;
+        ctx.accounts.profile.set_name("paired")?;
         Ok(())
     }
 
@@ -916,6 +939,16 @@ mod features {
         let counter = &mut ctx.accounts.counter;
         counter.set_authority(user)?;
         counter.set_count(ctx.data.by)?;
+        Ok(())
+    }
+
+    #[instruction(42)]
+    pub fn close_counter(_ctx: Ctx<CloseCounter>) -> Result<()> {
+        Ok(())
+    }
+
+    #[instruction(43)]
+    pub fn claim_unsigned(_ctx: Ctx<ClaimUnsigned>) -> Result<()> {
         Ok(())
     }
 }

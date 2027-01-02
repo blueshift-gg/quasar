@@ -1,0 +1,33 @@
+error[E0080]: evaluation panicked: the account kinds a program owns share one discriminator width
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `quasar_lang::system::migrate::<Old, New, quasar_lang::wrapper::Signer>::{constant#0}` failed here
+  |
+ ::: $WORKSPACE/lang/src/system.rs
+  |
+  | /         assert!(
+  | |             O::DISCRIMINATOR.len() == N::DISCRIMINATOR.len(),
+  | |             "the account kinds a program owns share one discriminator width"
+  | |         );
+  | |_________- in this macro invocation
+
+note: erroneous constant encountered
+ --> $WORKSPACE/lang/src/system.rs
+  |
+  | /     const {
+  | |         assert!(O::PROGRAM_OWNED && N::PROGRAM_OWNED, "only this program's kinds migrate");
+  | |         assert!(
+  | |             O::DISCRIMINATOR.len() == N::DISCRIMINATOR.len(),
+  | |             "the account kinds a program owns share one discriminator width"
+  | |         );
+  | |     };
+  | |_____^
+
+note: the above error was encountered while instantiating `fn migrate::<Old, New, quasar_lang::wrapper::Signer>`
+  --> tests/ui/fail/migrate_discriminator_width_mismatch.rs:21:10
+   |
+21 | #[derive(Accounts)]
+   |          ^^^^^^^^
+   |
+   = note: this note originates in the derive macro `Accounts` (in Nightly builds, run with -Z macro-backtrace for more info)

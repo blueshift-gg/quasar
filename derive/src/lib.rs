@@ -15,16 +15,17 @@ use syn::{DeriveInput, ItemEnum, ItemFn, ItemMod, ItemStruct, Path, parse_macro_
 /// `#[account(..)]` checks run, in the order written, as soon as every field
 /// they name has loaded.
 ///
-/// `#[account(zero)]` claims an account the client already created through the
-/// System Program (owned by this program, sized to `capacity::<K>()`, with a
-/// zeroed discriminator), without a payer, `system_program`, rent read, or
-/// signature. Only the discriminator prefix is checked for zeros (sound because
-/// every kind a program owns has a nonzero discriminator of one shared width,
-/// except data this program itself wrote through `UncheckedAccount` with a zero
-/// prefix). Because no signature is required, create and claim the account in
-/// the same transaction so nobody else can claim it first. Variable-length
-/// kinds shrink to their content after the handler, leaving excess lamports in
-/// the account, and can then grow by at most 10 KiB per instruction.
+/// `#[account(zero)]` claims a fixed-size account the client already created
+/// through the System Program, without a payer, `system_program` or reading
+/// the rent: one this program owns, `capacity::<K>()` bytes long, holding
+/// lamports, whose discriminator is all zeros and whose body is a valid `K`.
+/// The rest of the body is not checked for zeros, so an account left that way
+/// by an earlier deployment, another framework or raw writes is claimed too.
+///
+/// As with `init`, the account signs, so that nobody else can claim it first.
+/// An address without a key, as `createAccountWithSeed` makes, takes
+/// `zero(unsigned)`: create and claim it in the same transaction, or anyone
+/// can claim it in between.
 ///
 /// `#[data(T)]` makes the instruction data, `data`, readable by the
 /// constraints; the handler then takes `Ctx<Self, T>`.

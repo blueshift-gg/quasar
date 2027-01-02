@@ -1,30 +1,16 @@
 error[E0080]: evaluation panicked: `zero` claims accounts this program owns
- --> $RUST/core/src/panic.rs
-  |
-  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
-  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `quasar_lang::system::zero::<External>::{constant#0}` failed here
-  |
- ::: $WORKSPACE/lang/src/system.rs
-  |
-  |         assert!(K::PROGRAM_OWNED, "`zero` claims accounts this program owns");
-  |         --------------------------------------------------------------------- in this macro invocation
-
-note: erroneous constant encountered
- --> $WORKSPACE/lang/src/system.rs
-  |
-  | /     const {
-  | |         assert!(K::PROGRAM_OWNED, "`zero` claims accounts this program owns");
-  | |         assert!(
-  | |             !K::DISCRIMINATOR.is_empty() && !is_zeroed(K::DISCRIMINATOR),
-  | |             "`zero` needs a non-empty, nonzero discriminator"
-  | |         );
-  | |     };
-  | |_____^
-
-note: the above error was encountered while instantiating `fn zero::<External>`
-  --> tests/ui/fail/zero_not_program_owned.rs:12:10
+  --> tests/ui/fail/zero_not_program_owned.rs:15:14
    |
-12 | #[derive(Accounts)]
-   |          ^^^^^^^^
+15 |     pub ext: Account<External>,
+   |              ^^^^^^^ evaluation of `_` failed inside this call
    |
-   = note: this note originates in the derive macro `Accounts` (in Nightly builds, run with -Z macro-backtrace for more info)
+note: inside `zeroable::<quasar_lang::account::Account<External>>`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/lang/src/system.rs
+   |
+   |     assert!(W::PROGRAM_OWNED, "`zero` claims accounts this program owns");
+   |     --------------------------------------------------------------------- in this macro invocation

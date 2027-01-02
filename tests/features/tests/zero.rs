@@ -1,4 +1,4 @@
-use features::{BigProfile, By, Counter, ID, Large, Profile, Vault, VaultV1};
+use features::{By, Counter, Flagged, ID, Large, Profile, Vault, VaultV1};
 use quasar_lang::{
     Address, ProgramError,
     account::{Kind, capacity},
@@ -76,6 +76,32 @@ fn zero_rejects_readonly_account() {
 }
 
 #[test]
+fn zero_requires_a_signature_unless_unsigned() {
+    let mut t = Test::new(ID, "features");
+    let counter = zeroed_account(&mut t, COUNTER_CAP);
+
+    let mut ix = features::claim_minimal::instruction(counter, ());
+    ix.accounts[0].is_signer = false;
+    t.run(ix).fails(ProgramError::MissingRequiredSignature);
+    assert_eq!(t.data(&counter), [0; COUNTER_CAP]);
+
+    let ix = features::claim_unsigned::instruction(counter, ());
+    assert!(!ix.accounts[0].is_signer && ix.accounts[0].is_writable);
+    t.run(ix).succeeds();
+    assert_eq!(t.data(&counter)[0], Counter::DISCRIMINATOR[0]);
+}
+
+#[test]
+fn zero_rejects_zero_lamports() {
+    let mut t = Test::new(ID, "features");
+    let user = t.wallet(1_000_000);
+    let unfunded = t.account_with(ID, 0, vec![0; COUNTER_CAP]);
+
+    t.run(features::claim_counter::instruction((user, unfunded), By { by: 1 }))
+        .fails(ProgramError::AccountNotRentExempt);
+}
+
+#[test]
 fn zero_rejects_account_already_holding_another_kind() {
     let mut t = Test::new(ID, "features");
     let user = t.wallet(1_000_000);
@@ -101,12 +127,22 @@ fn zero_validates_body_and_runs_post_claim_checks() {
     let mut t = Test::new(ID, "features");
     let user = t.wallet(1_000_000);
 
-    // Invalid body bytes (String len 17 > max_len 16) with zero discriminator rejected by Account::created.
-    let mut bad_profile = vec![0u8; capacity::<Profile>()];
-    bad_profile[1..5].copy_from_slice(&17u32.to_le_bytes());
-    let profile = t.account_with(ID, t.rent(bad_profile.len()), bad_profile);
-    t.run(features::claim_profile::instruction((user, profile), ()))
+    // Invalid body bytes (`bool` = 2) with zero discriminator rejected before writing discriminator.
+    let mut bad_flagged = vec![0u8; capacity::<Flagged>()];
+    bad_flagged[1] = 2;
+    let flagged = t.account_with(ID, t.rent(bad_flagged.len()), bad_flagged);
+    t.run(features::claim_flagged::instruction((user, flagged), By { by: 5 }))
         .fails(ProgramError::InvalidAccountData);
+
+    // Valid pre-existing body (active = true, value = 9) with zero discriminator is claimed.
+    let mut valid_flagged = vec![0u8; capacity::<Flagged>()];
+    valid_flagged[1] = 1;
+    valid_flagged[2..10].copy_from_slice(&9u64.to_le_bytes());
+    let ok_flagged = t.account_with(ID, t.rent(valid_flagged.len()), valid_flagged);
+    t.run(features::claim_flagged::instruction((user, ok_flagged), By { by: 12 })).succeeds();
+    let saved = t.read::<Flagged>(&ok_flagged);
+    assert!(saved.active);
+    assert_eq!(saved.value, 12);
 
     // Post-claim `check(counter.count() == 0)` runs after `zero`.
     let clean = zeroed_account(&mut t, COUNTER_CAP);
@@ -121,48 +157,57 @@ fn zero_validates_body_and_runs_post_claim_checks() {
 }
 
 #[test]
-fn zero_claims_variable_length_kind_and_settles_length_keeping_lamports() {
+fn zero_claims_multiple_fields_and_rejects_duplicates() {
     let mut t = Test::new(ID, "features");
-    let owner = t.wallet(1_000_000);
-    let cap = capacity::<Profile>();
-    let rent = t.rent(cap);
-    let profile = t.account_with(ID, rent, vec![0; cap]);
+    let first = zeroed_account(&mut t, COUNTER_CAP);
+    let second = zeroed_account(&mut t, capacity::<Flagged>());
 
-    t.run(features::claim_profile::instruction((owner, profile), ())).succeeds();
+    t.run(features::claim_two::instruction((first, second), ())).succeeds();
+    assert_eq!(t.read::<Counter>(&first).count, 11);
+    let saved = t.read::<Flagged>(&second);
+    assert!(saved.active);
+    assert_eq!(saved.value, 22);
 
-    let saved = t.read::<Profile>(&profile);
-    assert_eq!(saved.name, "quasar");
-    assert_eq!(saved.members, vec![owner]);
-    let settled_len = 1 + (4 + 6) + (4 + 32);
-    assert_eq!(t.data(&profile).len(), settled_len);
-    // Excess lamports stay in the account because there is no payer.
-    assert_eq!(t.lamports(&profile), rent);
+    let dup = zeroed_account(&mut t, COUNTER_CAP);
+    t.run(features::claim_two::instruction((dup, dup), ())).fails(Error::DuplicateAccount);
 }
 
 #[test]
-fn zero_variable_length_kind_over_10kib_shrinks_then_grows_at_most_10kib() {
+fn zero_works_beside_init_and_instruction_data_checks() {
     let mut t = Test::new(ID, "features");
-    let cap = capacity::<BigProfile>();
-    assert!(cap > 10 * 1024);
-    let rent = t.rent(cap);
-    let big = t.account_with(ID, rent, vec![0; cap]);
+    let payer = t.wallet(1_000_000_000);
+    let counter = zeroed_account(&mut t, COUNTER_CAP);
+    let profile = t.wallet(0);
 
-    // Claimed at full >10 KiB capacity, writes 4 bytes -> settles down to 9 bytes.
-    t.run(features::claim_big_profile::instruction(big, ())).succeeds();
-    assert_eq!(t.data(&big).len(), 1 + 4 + 4);
-    assert_eq!(t.lamports(&big), rent);
+    // `check(data.by == 7)` fails when `by != 7`.
+    t.run(features::claim_with_init::instruction(
+        (payer, counter, profile, Address::default()),
+        By { by: 8 },
+    ))
+    .fails(Error::Constraint);
 
-    // Growing by more than 10 KiB in one subsequent instruction fails (capped at original + 10 KiB).
-    t.run(features::grow_big_profile::instruction(big, By { by: 12_000 }))
-        .fails(ProgramError::AccountDataTooSmall);
+    // Succeeds when `by == 7`, claiming `counter` and creating+settling `profile`.
+    t.run(features::claim_with_init::instruction(
+        (payer, counter, profile, Address::default()),
+        By { by: 7 },
+    ))
+    .succeeds();
+    assert_eq!(t.read::<Counter>(&counter).count, 7);
+    assert_eq!(t.read::<Profile>(&profile).name, "paired");
+    assert_eq!(t.lamports(&profile), t.rent(t.data(&profile).len()));
+}
 
-    // Growing within the 10 KiB per-instruction realloc reserve succeeds (9 -> 10249 bytes, delta = 10240).
-    t.run(features::grow_big_profile::instruction(big, By { by: 10_244 })).succeeds();
-    assert_eq!(t.data(&big).len(), 1 + 4 + 10_244);
+#[test]
+fn zero_closed_account_cannot_be_reclaimed_without_recreating() {
+    let mut t = Test::new(ID, "features");
+    let to = t.wallet(1_000_000);
+    let counter = zeroed_account(&mut t, COUNTER_CAP);
 
-    // A second instruction can now grow the rest of the way to capacity (12_288 bytes).
-    t.run(features::grow_big_profile::instruction(big, By { by: 12_288 })).succeeds();
-    assert_eq!(t.data(&big).len(), cap);
+    t.run(features::claim_minimal::instruction(counter, ())).succeeds();
+    t.run(features::close_counter::instruction((counter, to), ())).succeeds();
+    assert_eq!(t.owner(&counter), Address::default());
+
+    t.run(features::claim_minimal::instruction(counter, ())).fails(ProgramError::IllegalOwner);
 }
 
 #[test]
@@ -186,18 +231,18 @@ fn zero_claims_fixed_kind_over_10kib() {
 }
 
 #[test]
-fn zero_idl_and_metas_are_writable_and_not_signer() {
+fn zero_idl_and_metas_are_writable_and_signer() {
     let user = Address::new_unique();
     let counter = Address::new_unique();
 
     let ix = features::claim_counter::instruction((user, counter), By { by: 1 });
     assert_eq!(ix.accounts.len(), 2);
     assert!(ix.accounts[0].is_signer && !ix.accounts[0].is_writable);
-    assert!(!ix.accounts[1].is_signer && ix.accounts[1].is_writable);
+    assert!(ix.accounts[1].is_signer && ix.accounts[1].is_writable);
 
     let min_ix = features::claim_minimal::instruction(counter, ());
     assert_eq!(min_ix.accounts.len(), 1);
-    assert!(!min_ix.accounts[0].is_signer && min_ix.accounts[0].is_writable);
+    assert!(min_ix.accounts[0].is_signer && min_ix.accounts[0].is_writable);
 
     let idl = features::idl();
     let claim_counter = idl
@@ -208,15 +253,16 @@ fn zero_idl_and_metas_are_writable_and_not_signer() {
     let counter_meta = &claim_counter.accounts[1];
     assert_eq!(counter_meta.name, "counter");
     assert!(counter_meta.writable);
-    assert!(!counter_meta.signer);
+    assert!(counter_meta.signer);
     assert!(!counter_meta.optional);
     assert!(!counter_meta.remaining);
 
     let claim_large =
         idl.instructions.iter().find(|ix| ix.name == "claim_large").expect("claim_large in IDL");
     assert!(claim_large.accounts[0].writable);
-    assert!(!claim_large.accounts[0].signer);
-    assert!(idl.kinds.iter().any(|kind| kind.name == "Large"));
+    assert!(claim_large.accounts[0].signer);
+    let large_kind = idl.kinds.iter().find(|kind| kind.name == "Large").expect("Large in IDL");
+    assert_eq!(large_kind.size, Some(capacity::<Large>()));
 }
 
 #[test]
@@ -270,6 +316,18 @@ fn zero_debug_build_explains_each_rejection() {
         "error[AccountAlreadyInitialized]: account `counter` starts with [5], expected all zeros",
     );
 
+    // Zero lamports.
+    let unfunded = t.account_with(ID, 0, vec![0; COUNTER_CAP]);
+    let out = t.run(features::claim_counter::instruction((user, unfunded), By { by: 1 }));
+    said(out, "error[AccountNotRentExempt]: account `counter` has 0 lamports");
+
+    // Missing signature.
+    let unsigned = zeroed_account(&mut t, COUNTER_CAP);
+    let mut ix = features::claim_counter::instruction((user, unsigned), By { by: 1 });
+    ix.accounts[1].is_signer = false;
+    let out = t.run(ix);
+    said(out, "error[MissingRequiredSignature]: account `counter` ");
+
     // Read-only account.
     let ro = zeroed_account(&mut t, COUNTER_CAP);
     let mut ix = features::claim_counter::instruction((user, ro), By { by: 1 });
@@ -277,14 +335,14 @@ fn zero_debug_build_explains_each_rejection() {
     let out = t.run(ix);
     said(out, "error[Immutable]: account `counter` is read-only in the instruction");
 
-    // Invalid body rejected by Account::created.
-    let mut bad_profile = vec![0u8; capacity::<Profile>()];
-    bad_profile[1..5].copy_from_slice(&17u32.to_le_bytes());
-    let profile = t.account_with(ID, t.rent(bad_profile.len()), bad_profile);
-    let out = t.run(features::claim_profile::instruction((user, profile), ()));
+    // Invalid body rejected before writing discriminator.
+    let mut bad_flagged = vec![0u8; capacity::<Flagged>()];
+    bad_flagged[1] = 2;
+    let flagged = t.account_with(ID, t.rent(bad_flagged.len()), bad_flagged);
+    let out = t.run(features::claim_flagged::instruction((user, flagged), By { by: 1 }));
     said(
         out,
-        "error[InvalidAccountData]: account `profile` does not hold a valid value of its type",
+        "error[InvalidAccountData]: account `flagged` does not hold a valid value of its type",
     );
 }
 

@@ -34,9 +34,19 @@ struct Constraints {
 type Key = (Ident, TokenStream, Option<Ident>);
 
 enum Init {
-    Create { payer: Ident, idempotent: bool },
-    Migrate { from: Box<Type>, payer: Ident },
-    Zero(Span),
+    Create {
+        payer: Ident,
+        idempotent: bool,
+    },
+    Migrate {
+        from: Box<Type>,
+        payer: Ident,
+    },
+    /// `unsigned`: the account need not sign for its own claim.
+    Zero {
+        span: Span,
+        unsigned: bool,
+    },
 }
 
 enum Check {
@@ -128,16 +138,21 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
         // How the field loads: as declared, or as the account an `init`
         // creates or a `Pda` checks.
         let (load, signs) = match (&constraints.init, constraints.seeds()) {
-            (Some(Init::Create { .. }), None) => (quote!(::quasar_lang::wrapper::Signer), true),
-            (Some(Init::Create { .. } | Init::Migrate { .. } | Init::Zero(_)), _) => {
-                (quote!(::quasar_lang::wrapper::UncheckedAccount), false)
+            (Some(Init::Create { .. } | Init::Zero { unsigned: false, .. }), None) => {
+                (quote!(::quasar_lang::wrapper::Signer), true)
             }
+            (Some(_), _) => (quote!(::quasar_lang::wrapper::UncheckedAccount), false),
             (None, Some(_)) => (quote!(<#ty as ::quasar_lang::pda::Seeded>::Account), false),
             (None, None) => (quote!(#ty), false),
         };
         // Checked where the field's type is written, so an error points there.
-        if constraints.seeds().is_none() && matches!(constraints.init, None | Some(Init::Zero(_))) {
+        if constraints.seeds().is_none()
+            && matches!(constraints.init, None | Some(Init::Zero { .. }))
+        {
             type_checks.push(quote_spanned!(ty.span()=> ::quasar_lang::field::not_pda::<#ty>();));
+        }
+        if matches!(constraints.init, Some(Init::Zero { .. })) {
+            type_checks.push(quote_spanned!(ty.span()=> ::quasar_lang::system::zeroable::<#ty>();));
         }
         if constraints.close.is_some() {
             type_checks
@@ -258,7 +273,7 @@ pub fn expand(input: &DeriveInput) -> Result<TokenStream> {
         .then(|| rent_source(names.iter().map(|name| quote!(&self.#name)).collect()));
     let named = by_name.then(|| named(&names));
     let cpi = cpi_accounts(name, &client, &enforces);
-    let client = client_impl(name, &client, &remarks);
+    let client = client_impl(name, &client, &types, &remarks);
 
     Ok(quote! {
         const _: () = {
@@ -358,7 +373,7 @@ fn parse_constraints(field: &Field, names: &[&Ident]) -> Result<Constraints> {
             if path.is_ident("mut") {
                 constraints.writable = true;
             } else if path.is_ident("init") {
-                if matches!(constraints.init, Some(Init::Zero(_))) {
+                if matches!(constraints.init, Some(Init::Zero { .. })) {
                     return Err(meta.error("`init` cannot be combined with `zero`"));
                 }
                 let (mut payer, mut idempotent) = (None, false);
@@ -375,7 +390,7 @@ fn parse_constraints(field: &Field, names: &[&Ident]) -> Result<Constraints> {
                 let payer = payer.ok_or_else(|| meta.error("`init` needs `payer = ..`"))?;
                 constraints.init = Some(Init::Create { payer, idempotent });
             } else if path.is_ident("migrate") {
-                if matches!(constraints.init, Some(Init::Zero(_))) {
+                if matches!(constraints.init, Some(Init::Zero { .. })) {
                     return Err(meta.error("`migrate` cannot be combined with `zero`"));
                 }
                 let (mut from, mut payer) = (None, None);
@@ -394,8 +409,12 @@ fn parse_constraints(field: &Field, names: &[&Ident]) -> Result<Constraints> {
                 };
                 constraints.init = Some(Init::Migrate { from, payer });
             } else if path.is_ident("zero") {
-                if !meta.input.is_empty() && !meta.input.peek(Token![,]) {
-                    return Err(meta.error("`zero` takes no arguments"));
+                let mut unsigned = false;
+                if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|inner| {
+                        unsigned = inner.path.is_ident("unsigned");
+                        if unsigned { Ok(()) } else { Err(inner.error("expected `unsigned`")) }
+                    })?;
                 }
                 match &constraints.init {
                     Some(Init::Create { .. }) => {
@@ -404,10 +423,10 @@ fn parse_constraints(field: &Field, names: &[&Ident]) -> Result<Constraints> {
                     Some(Init::Migrate { .. }) => {
                         return Err(meta.error("`zero` cannot be combined with `migrate`"));
                     }
-                    Some(Init::Zero(_)) => {
+                    Some(Init::Zero { .. }) => {
                         return Err(meta.error("`zero` is declared twice"));
                     }
-                    None => constraints.init = Some(Init::Zero(path.span())),
+                    None => constraints.init = Some(Init::Zero { span: path.span(), unsigned }),
                 }
             } else if path.is_ident("seeds") {
                 if constraints.seeds().is_some() {
@@ -469,7 +488,7 @@ fn parse_constraints(field: &Field, names: &[&Ident]) -> Result<Constraints> {
             Ok(())
         })?;
     }
-    if matches!(constraints.init, Some(Init::Zero(_))) {
+    if matches!(constraints.init, Some(Init::Zero { .. })) {
         if let Some(span) = constraints
             .checks
             .iter()
@@ -635,11 +654,7 @@ fn checks(
         };
         checks.push(match check {
             // `init` created the account at the seeds' address.
-            Check::Seeds(_)
-                if matches!(constraints.init, Some(Init::Create { .. } | Init::Migrate { .. })) =>
-            {
-                continue;
-            }
+            Check::Seeds(_) if constraints.init.is_some() => continue,
             Check::Seeds(Seeds { by_name: true, .. }) => quote! {
                 let #name = {
                     let bump = {
@@ -884,7 +899,7 @@ fn init_step(
     index: usize,
 ) -> Result<TokenStream> {
     let (payer, idempotent) = match init {
-        Init::Zero(span) => {
+        Init::Zero { span, .. } => {
             let field = name.to_string();
             let label =
                 format!("account #{index} of the instruction, `{name}`, does not satisfy this");
@@ -1041,10 +1056,11 @@ fn last_named(tokens: TokenStream, names: &[&Ident]) -> Option<usize> {
 }
 
 /// Account metas and the IDL, on the host. A field `init` creates without
-/// seeds signs for its own creation.
+/// seeds signs for its own creation, and one `zero` claims for its claim.
 fn client_impl(
     name: &Ident,
     fields: &[(&Ident, TokenStream, bool)],
+    types: &[&Type],
     remarks: &[TokenStream],
 ) -> TokenStream {
     let program = Ident::new("program", Span::mixed_site());
@@ -1065,8 +1081,9 @@ fn client_impl(
         let name = name.to_string();
         quote!(<#ty as ::quasar_lang::field::Field>::idl(#name, #writable))
     });
-    let kinds =
-        fields.iter().map(|(_, ty, _)| quote!(<#ty as ::quasar_lang::field::Field>::idl_kind()));
+    // From the declared types: a field that signs for its creation loads as a
+    // `Signer`, which has no kind.
+    let kinds = types.iter().map(|ty| quote!(<#ty as ::quasar_lang::field::Field>::idl_kind()));
     quote! {
         ::quasar_lang::host_only! {
             impl ::quasar_lang::client::ClientAccounts for #name {
